@@ -1,4 +1,60 @@
+# ---- OS noise ----
 .DS_Store
-node_modules/
+Thumbs.db
+*.swp
+*~
+
+# ---- secrets / local config ----
 .env
+.env.*
+!.env.example
+*.pem
+.secrets/
+
+# ---- Python ----
+__pycache__/
+*.py[cod]
+*.egg-info/
+*.egg
+.eggs/
+build/
+dist/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+.tox/
+uv.lock.bak
+
+# ---- Go ----
+/worker/bin/
+/worker/nsaas-worker
+/worker/nsaas-worker-*
+*.test
+*.out
+coverage.out
+
+# ---- NSaaS runtime data (SQLite WAL, object store, slot results) ----
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+/data/
+/var/
+/run/
+*.tar.zst
+slot-results/
+object_store/
+nsaas-data/
 *.log
+
+# ---- local test / scratch data ----
+/tmp/
+scratch/
+.local/
+.tmp/

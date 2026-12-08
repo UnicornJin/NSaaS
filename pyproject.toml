@@ -1,0 +1,55 @@
+[project]
+name = "nsaas"
+version = "0.0.1"
+description = "NSaaS — Network Simulator as a Service: distributed build & execution platform"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "Proprietary" }
+authors = [{ name = "NSaaS" }]
+
+# Core runtime dependencies shared by control_plane/ and cli/.
+# Simulator-specific dependencies belong in the adapters, never here.
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.32",
+    "pydantic>=2.9",
+    "typer>=0.15",
+    "httpx>=0.27",
+    "zstandard>=0.23",
+    "pyyaml>=6.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3",
+    "pytest-asyncio>=0.24",
+    "ruff>=0.7",
+    "mypy>=1.13",
+]
+
+# Monorepo of mixed languages: the Python sources are not a distributable
+# package yet. `package = false` keeps `uv sync` dependency-only, so the
+# control_plane/adapters/cli layout can be finalised in Milestone 1.
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+minversion = "8.0"
+addopts = "-q --strict-markers"
+asyncio_mode = "auto"
+testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+src = ["control_plane", "adapters", "cli"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "ASYNC", "RUF"]
+ignore = ["E501"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+warn_unused_ignores = true
+disallow_untyped_defs = true

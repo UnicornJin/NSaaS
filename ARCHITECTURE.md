@@ -1,0 +1,290 @@
+# NSaaS Architecture Specification
+
+## 1. System Overview & Node Topology
+
+NSaaS separates **machine identity** from **functional roles**. Any machine in the Tailscale mesh can join the cluster with one or more roles, enabling multi-machine, multi-AI-account development without coupling to a single gateway or laptop.
+
+### 1.1 Node Roles & Tiers
+| Role | Cardinality | Description |
+| :--- | :--- | :--- |
+| `control` | 1 (always-on) | Runs Gateway API (FastAPI), SQLite WAL state store, Gang Scheduler, Object Store. Default host: `node-a`. |
+| `dev` | N (any OS) | Runs `nsaas` CLI. Can submit source snapshots, monitor logs, pull results, and deploy framework updates. May sleep/disconnect freely. |
+| `worker` | N (Linux/macOS) | Runs `nsaas-worker` (Go static binary). Reports hardware metrics, executes builds, and runs simulation slots. |
+
+Workers are further classified by **`tier`**:
+- **`stable`**: Always-on servers/desktops (e.g., `node-a`, `node-b`, `node-c`). Eligible for long jobs, shared builds, and multi-node Gang tasks (`gang_size > 1`).
+- **`ephemeral`**: Laptops/workstations (e.g., workspace host). Supports `nsaas worker pause/resume`. Eligible **only** for `gang_size == 1` tasks; tasks auto-reschedule if the node disconnects.
+
+### 1.2 Network Planes
+- **Control Plane Network**: Tailscale mesh (`control_addr`, e.g., `http://node-a:8080`). Used for heartbeats, leases, artifact transfer, and log streaming. Auth via static cluster bearer token (`Authorization: Bearer <token>`).
+- **Data Plane Fabrics**: Named network interfaces reported by each worker (e.g., `fabrics: {"rack-lan": "198.51.100.10", "tailscale": "100.x.y.z"}`). Multi-node `days` Gang jobs require all assigned workers to share the specified `fabric` tag (e.g., `rack-lan` between `node-a` and `node-b`).
+
+---
+
+## 2. Core Domain Model: Codebase → Build → Run
+
+Every experiment moves through three immutable, content-addressed stages:
+
+```text
+[SourceSnapshot] ──(BuildPlan)──> [BuildArtifact] ──(Scheduler)──> [Experiment -> TaskGroup -> TaskSlot]
+ repo + tree_hash                  sim + tree_hash                  artifact + canonical_config + seed
+ + stream_key                      + profile + env_sig              + gang_size + fabric
+```
+
+### 2.1 Codebase Layer (`SourceSnapshot`)
+- Researchers edit simulator source code continuously without committing every test.
+- `nsaas submit` computes a deterministic `tree_hash = sha256(tracked_HEAD + working_diff + untracked_src_files)` using the simulator adapter's include/exclude rules (excluding `build/`, `target/`, `.git/`, result traces).
+- Packs source into `src_<tree_hash>.tar.zst` and uploads to Control Plane Object Store (skipped if `tree_hash` already exists).
+- Records provenance metadata: `origin_host`, `origin_path`, `git_branch`, `git_commit`, `dirty_patch_path`, and **`stream_key`** (default: `<origin_host>:<git_branch>`, overridable via `--stream`).
+
+### 2.2 Build Layer (`BuildStrategy` & `BuildArtifact`)
+Two build strategies are supported per adapter:
+1. **`on_worker_incremental`** (Default for `ns-3`, `htsim`):
+   - Worker fetches `src_<tree_hash>.tar.zst`.
+   - Syncs changed files into a persistent workspace keyed by `(repo_id, stream_key, build_profile)` (LRU-pruned, default keep 3 streams per repo) while preserving `build/` or `cmake-cache/`.
+   - Acquires a file lock (`flock`) on the workspace and executes `BuildPlan.compile_cmd` (e.g., Ninja/Make incremental build).
+2. **`builder_distribute`** (Default for `days` Rust release builds):
+   - Control Plane selects one high-CPU `stable` worker matching `(os, arch, libc_sig)` to compile once.
+   - Worker packages binary output into `artifact_<build_hash>.tar.zst` and uploads to Object Store.
+   - Other homogeneous workers download the prebuilt artifact directly.
+
+### 2.3 Execution Layer (`Experiment` → `TaskGroup` → `TaskSlot`)
+- **`Experiment`**: Top-level user submission expanding a parameter matrix (`exp.yaml`) into $N$ runs.
+- **`TaskGroup`**: Atomic unit of simulation scheduling. Represents one logical simulation run with deterministic cache key `run_hash = sha256(sim_type + tree_hash + build_profile + canonical_params_json + seed)`.
+  - If a prior `TaskGroup` with the same `run_hash` succeeded (and `--no-cache` is not set), it is marked `CACHED` and skipped.
+  - `gang_size == 1` for single-node runs (`ns-3`, `htsim`, single-node `days`).
+  - `gang_size == K` for cross-node distributed runs (distributed `days`).
+- **`TaskSlot`**: One physical OS process on a specific Worker (`rank = 0 .. K-1`).
+
+---
+
+## 3. SQLite Schema (WAL Mode)
+
+Database lives on the Control Plane (`<data_dir>/nsaas.db`) with `PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;`.
+
+```sql
+CREATE TABLE nodes (
+    node_id         TEXT PRIMARY KEY,
+    hostname        TEXT NOT NULL,
+    roles_json      TEXT NOT NULL,        -- ["control","dev","worker"]
+    tier            TEXT NOT NULL,        -- "stable" | "ephemeral"
+    status          TEXT NOT NULL,        -- "ONLINE" | "PAUSED" | "OFFLINE"
+    os              TEXT NOT NULL,        -- "linux" | "darwin"
+    arch            TEXT NOT NULL,        -- "amd64" | "arm64"
+    libc_sig        TEXT NOT NULL,        -- e.g., "glibc-2.39" or "darwin"
+    control_url     TEXT,                 -- optional callback or tailscale IP
+    fabrics_json    TEXT NOT NULL,        -- {"rack-lan": "198.51.100.10", "tailscale": "100.x.y.z"}
+    simulators_json TEXT NOT NULL,        -- ["ns3", "htsim", "days", "mock"]
+    cpu_total       INTEGER NOT NULL,
+    cpu_reserved    INTEGER NOT NULL DEFAULT 0,
+    cpu_free        INTEGER NOT NULL,     -- reported live
+    mem_total_mb    INTEGER NOT NULL,
+    mem_reserved_mb INTEGER NOT NULL DEFAULT 0,
+    mem_free_mb     INTEGER NOT NULL,     -- reported live
+    disk_free_gb    INTEGER NOT NULL,
+    agent_version   TEXT NOT NULL,
+    last_heartbeat  REAL NOT NULL
+);
+
+CREATE TABLE snapshots (
+    tree_hash       TEXT PRIMARY KEY,
+    repo_id         TEXT NOT NULL,
+    sim_type        TEXT NOT NULL,
+    stream_key      TEXT NOT NULL,
+    origin_host     TEXT NOT NULL,
+    origin_path     TEXT NOT NULL,
+    git_branch      TEXT,
+    git_commit      TEXT,
+    object_path     TEXT NOT NULL,        -- relative path in Object Store
+    patch_path      TEXT,                 -- optional git diff patch
+    created_at      REAL NOT NULL
+);
+
+CREATE TABLE artifacts (
+    build_hash      TEXT PRIMARY KEY,     -- sha256(tree_hash + sim_type + profile + env_sig)
+    tree_hash       TEXT NOT NULL REFERENCES snapshots(tree_hash),
+    sim_type        TEXT NOT NULL,
+    build_profile   TEXT NOT NULL,
+    env_sig         TEXT NOT NULL,        -- "<os>/<arch>/<libc_sig>"
+    strategy        TEXT NOT NULL,        -- "on_worker_incremental" | "builder_distribute"
+    status          TEXT NOT NULL,        -- "PENDING" | "BUILDING" | "READY" | "FAILED"
+    builder_node_id TEXT,
+    object_path     TEXT,                 -- populated for builder_distribute
+    build_log_path  TEXT,
+    created_at      REAL NOT NULL,
+    updated_at      REAL NOT NULL
+);
+
+CREATE TABLE experiments (
+    exp_id          TEXT PRIMARY KEY,
+    name            TEXT NOT NULL,
+    sim_type        TEXT NOT NULL,
+    tree_hash       TEXT NOT NULL REFERENCES snapshots(tree_hash),
+    stream_key      TEXT NOT NULL,
+    build_profile   TEXT NOT NULL,
+    spec_yaml       TEXT NOT NULL,
+    status          TEXT NOT NULL,        -- "PENDING" | "RUNNING" | "COMPLETED" | "FAILED" | "CANCELLED"
+    created_by_host TEXT NOT NULL,
+    created_at      REAL NOT NULL,
+    finished_at     REAL
+);
+
+CREATE TABLE task_groups (
+    group_id        TEXT PRIMARY KEY,
+    exp_id          TEXT NOT NULL REFERENCES experiments(exp_id),
+    run_hash        TEXT NOT NULL,
+    params_json     TEXT NOT NULL,
+    seed            INTEGER NOT NULL DEFAULT 0,
+    gang_size       INTEGER NOT NULL DEFAULT 1,
+    cores_per_slot  INTEGER NOT NULL DEFAULT 1,
+    mem_mb_per_slot INTEGER NOT NULL DEFAULT 1024,
+    required_fabric TEXT,                 -- NULL for gang_size=1; e.g. "rack-lan" for gang_size>1
+    required_os     TEXT DEFAULT 'linux',
+    status          TEXT NOT NULL,        -- "PENDING"|"LEASING"|"RUNNING"|"SUCCEEDED"|"FAILED"|"CACHED"|"CANCELLED"
+    cached_from_id  TEXT,
+    metrics_json    TEXT,                 -- extracted structured summary metrics
+    retry_count     INTEGER NOT NULL DEFAULT 0,
+    max_retries     INTEGER NOT NULL DEFAULT 2,
+    created_at      REAL NOT NULL,
+    started_at      REAL,
+    finished_at     REAL
+);
+
+CREATE INDEX idx_task_groups_run_hash ON task_groups(run_hash, status);
+CREATE INDEX idx_task_groups_exp_status ON task_groups(exp_id, status);
+
+CREATE TABLE task_slots (
+    slot_id         TEXT PRIMARY KEY,
+    group_id        TEXT NOT NULL REFERENCES task_groups(group_id),
+    rank            INTEGER NOT NULL,
+    node_id         TEXT REFERENCES nodes(node_id),
+    lease_id        TEXT,
+    fabric_ip       TEXT,
+    allocated_ports TEXT,                 -- JSON array of ports e.g. [19001]
+    status          TEXT NOT NULL,        -- "PENDING"|"RESERVED"|"BUILDING"|"RUNNING"|"SUCCEEDED"|"FAILED"|"ABORTED"
+    exit_code       INTEGER,
+    result_path     TEXT,                 -- relative path in Object Store
+    log_path        TEXT,
+    started_at      REAL,
+    finished_at     REAL
+);
+```
+
+---
+
+## 4. Simulator Adapter Contract (Python Only)
+
+Adapters live in `adapters/` on the Control Plane (and are imported by CLI for source fingerprinting). Workers never execute Python adapters directly.
+
+```python
+class BuildPlan(BaseModel):
+    strategy: Literal["on_worker_incremental", "builder_distribute"]
+    repo_id: str
+    tree_hash: str
+    stream_key: str
+    build_profile: str
+    compile_cmd: list[str]            # executed in workspace dir
+    env: dict[str, str] = {}
+    preserve_paths: list[str] = []    # e.g., ["build", "cmake-cache"] or ["target"]
+    artifact_globs: list[str] = []    # files to tar up if strategy == builder_distribute
+
+class RunPlan(BaseModel):
+    argv: list[str]                   # supports placeholders: {WORKSPACE}, {SLOT_DIR}
+    cwd: str                          # "{SLOT_DIR}" or "{WORKSPACE}"
+    env: dict[str, str] = {}
+    files_to_write: dict[str, str] = {}  # relative path in SLOT_DIR -> file content
+    collect_globs: list[str] = ["*.json", "*.csv", "stdout.log", "stderr.log"]
+    timeout_sec: int | None = None
+    nice_level: int = 0               # e.g., 10 on desktop worker
+
+class SimulatorAdapter(Protocol):
+    name: str  # "mock" | "ns3" | "htsim" | "days"
+
+    def fingerprint_rules(self) -> FingerprintSpec: ...
+    def plan_resources(self, params: dict) -> GangResourceSpec: ...
+    def make_build_plan(self, snapshot: SnapshotMeta, profile: str, jobs: int) -> BuildPlan: ...
+    def materialize_slot(
+        self,
+        params: dict,
+        seed: int,
+        slot_ctx: SlotContext,  # rank, gang_size, cluster_manifest (list of rank->ip:ports)
+    ) -> RunPlan: ...
+    def parse_metrics(self, slot_result_dir: Path, exit_code: int) -> dict: ...
+```
+
+### Simulator-Specific Notes
+- **`mock`** (Milestone 1): Runs a simple shell/binary test command, supports configurable sleep, memory allocation, exit codes, and `gang_size > 1` TCP echo/barrier verification to test Gang scheduling without compiling heavy C++/Rust code.
+- **`ns3`** (Milestone 2): `on_worker_incremental`, preserves `build/` and `cmake-cache/`. `materialize_slot` generates parameter flags or config files and runs the compiled target binary directly from `{WORKSPACE}/build/...` with isolated output directory `{SLOT_DIR}`.
+- **`htsim`** (Milestone 2): `on_worker_incremental`, selects sub-binary (e.g., `htsim_roce`, `htsim_ndp`), writes generated `.topo` / `.cm` files into `files_to_write`.
+- **`days`** (Milestone 3): `builder_distribute` (Rust `cargo build --release`, with optional fallback to `on_worker_incremental`). Supports both single-node multi-threaded (`gang_size=1, cores_per_slot=N`) and cross-node distributed (`gang_size=K`, injecting `ClusterManifest` rank & peer `ip:port` table into TOML config via `files_to_write`).
+
+---
+
+## 5. Scheduling & Gang Protocol
+
+Scheduling is **Control-Plane driven** (centralized matching + worker command polling/WebSocket) so multi-node Gang jobs never deadlock.
+
+### 5.1 Worker Registration & Heartbeat
+- Every 5 seconds, Worker sends `POST /api/v1/workers/heartbeat` containing live `cpu_free`, `mem_free_mb`, `disk_free_gb`, active `slot_ids`, and `status` (`ONLINE` / `PAUSED`).
+- Control Plane marks a worker `OFFLINE` if no heartbeat is received for **20 seconds** (`HEARTBEAT_TIMEOUT`).
+
+### 5.2 Atomic Lease Reservation (for both `gang_size = 1` and `gang_size > 1`)
+1. Scheduler picks highest-priority `PENDING` `TaskGroup`.
+2. Filters `ONLINE` workers matching: `os`, `sim_type in simulators`, `tier == stable` (if `gang_size > 1`), `required_fabric in fabrics`, and available capacity (`(cpu_free - cpu_reserved) >= cores_per_slot` and `(mem_free_mb - mem_reserved_mb) >= mem_mb_per_slot * 1.15`).
+3. Transitions `TaskGroup` to `LEASING` and issues `RESERVE_LEASE` commands (with TTL = 30s and `ports_needed`) to the $K$ selected workers.
+4. Each worker locks local CPU/mem budget, binds/probes $P$ free TCP ports on its `required_fabric` IP (or loopback if $K=1$), and responds `LEASE_ACK(lease_id, ports)`.
+5. **All-or-Nothing Commit**:
+   - If all $K$ workers `ACK` within timeout: Control Plane builds `ClusterManifest` (`[{rank, node_id, ip, ports}, ...]`), calls `adapter.materialize_slot()` for each rank, transitions `TaskGroup` to `RUNNING`, and sends `START_SLOT(lease_id, build_plan, run_plan)` to all $K$ workers.
+   - If any worker rejects or times out: Control Plane sends `RELEASE_LEASE` to all reserved workers and reverts `TaskGroup` to `PENDING`.
+
+### 5.3 Linked Fate & Fault Recovery
+- If any `TaskSlot` in a `TaskGroup` exits non-zero, or its hosting worker goes `OFFLINE`:
+  - Control Plane immediately sends `ABORT_SLOT` to all remaining slots in that `TaskGroup` (workers `SIGKILL` `-pgid`).
+  - If `retry_count < max_retries` (for worker failure / preemption / ephemeral disconnect), `TaskGroup` increments `retry_count` and returns to `PENDING`.
+  - Application-level non-zero exit codes (e.g., simulator assertion failure) mark `TaskGroup` as `FAILED` immediately without blind retrying unless configured.
+
+---
+
+## 6. Wire API Summary (`/api/v1`)
+
+### Worker Control Plane Endpoints
+- `POST /api/v1/workers/register` — Register node metadata, roles, tier, fabrics, and hardware.
+- `POST /api/v1/workers/heartbeat` — Report live resources and receive pending commands (`RESERVE_LEASE`, `RELEASE_LEASE`, `START_SLOT`, `ABORT_SLOT`, `RUN_BUILD`) — or long-poll / WebSocket `/api/v1/workers/{node_id}/stream`.
+- `POST /api/v1/workers/{node_id}/leases/{lease_id}/ack` — Confirm reservation & allocated ports.
+- `POST /api/v1/workers/{node_id}/slots/{slot_id}/event` — State updates (`BUILDING`, `RUNNING`, `SUCCEEDED`, `FAILED`) + log chunks.
+- `GET  /api/v1/objects/{path}` / `PUT /api/v1/objects/{path}` — Streamed `.tar.zst` upload/download (snapshots, artifacts, slot results).
+
+### Client & Cluster Management Endpoints
+- `GET  /api/v1/cluster/version` — Returns `{deployed_commit, deployed_at, api_version}` for safe Git fast-forward deploy checks.
+- `GET  /api/v1/cluster/nodes` — List all nodes, tiers, fabrics, live utilization.
+- `POST /api/v1/snapshots/check` / `POST /api/v1/snapshots` — Dedup check & upload source tarball.
+- `POST /api/v1/experiments` — Submit parsed `exp.yaml`, expand parameter matrix, check `run_hash` cache, enqueue `TaskGroup`s.
+- `GET  /api/v1/experiments/{exp_id}` — Detailed status, progress counts, aggregated metrics.
+- `POST /api/v1/experiments/{exp_id}/cancel` — Cancel pending & abort running groups.
+- `GET  /api/v1/slots/{slot_id}/logs` — Fetch or tail stdout/stderr logs.
+- `GET  /api/v1/experiments/{exp_id}/download` — Download aggregated metrics (CSV/Parquet/JSON) and/or raw slot archives.
+
+---
+
+## 7. Multi-Machine Development & Safe Deployment
+
+- **Cluster Enrollment**:
+  - `nsaas join --control http://node-a:8080 --token <tok> --role dev` (writes `~/.nsaas/config.yaml`).
+  - `nsaas join --control ... --role dev,worker --tier stable --fabric rack-lan=198.51.100.11 --reserve-cpu 2 --reserve-mem 4G` (installs user-level `systemd` or `launchd` service).
+- **Ephemeral Control**:
+  - `nsaas worker pause` / `nsaas worker resume` (local worker drains active tasks and stops accepting new leases).
+- **Safe Framework Deployment (`nsaas cluster deploy`)**:
+  1. Queries `GET /api/v1/cluster/version` on Control Plane.
+  2. Runs `git merge-base --is-ancestor <deployed_commit> HEAD` locally. Aborts if local repo is behind or diverged (prevents multi-account accidental rollback).
+  3. Cross-compiles `worker/` Go binaries for all registered `(os, arch)` targets.
+  4. Pushes updates over Tailscale SSH to `node-a` (Control Plane) and registered workers, restarts user services, and verifies `/healthz` + heartbeat recovery.
+
+---
+
+## 8. Milestone Roadmap
+
+- **Phase 0 (Cluster Probe & Repo Bootstrap)**: Read-only SSH hardware/OS/glibc/toolchain/fabric probe across workspace host, `node-a`, `node-b`, `node-c`; initialize monorepo & `cluster.yaml`.
+- **Milestone 1 (Core Skeleton + `mock` E2E)**: Control Plane FastAPI + SQLite WAL + Object Store + Go Worker + `nsaas` CLI + `mock` adapter. Prove multi-machine execution, memory-aware scheduling, `pause/resume`, and result collection across all real nodes.
+- **Milestone 2 (Codebase → Build → Run Pipeline)**: Source snapshot hashing, `stream_key` LRU incremental build workspaces with `flock`, `run_hash` cache dedup, `ns3` and `htsim` adapters.
+- **Milestone 3 (Gang Scheduling & `days`)**: Atomic multi-node lease reservation, dynamic port probing, `ClusterManifest`, `ABORT_GANG` linked-fate cleanup, `builder_distribute` strategy, and `days` adapter.
+- **Milestone 4 (Polish & Observability)**: `nsaas cluster deploy` with Git fast-forward guard, `nsaas join` auto-service installer, lightweight Web Dashboard on `node-a`, Parquet/CSV metric aggregation.
