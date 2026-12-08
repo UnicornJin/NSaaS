@@ -97,12 +97,47 @@ class Api:
     def set_node_state(self, node_id: str, state: str) -> dict[str, Any]:
         return self.post_json(f"/api/v1/cluster/nodes/{node_id}/state", {"state": state})
 
-    def submit(self, spec_yaml: str, name: str | None = None) -> dict[str, Any]:
+    def submit(
+        self,
+        spec_yaml: str,
+        name: str | None = None,
+        *,
+        tree_hash: str | None = None,
+        stream_key: str | None = None,
+        no_cache: bool = False,
+    ) -> dict[str, Any]:
         return self._request(
             "POST",
             "/api/v1/experiments",
-            json={"spec_yaml": spec_yaml, "name": name},
+            json={
+                "spec_yaml": spec_yaml,
+                "name": name,
+                "tree_hash": tree_hash,
+                "stream_key": stream_key,
+                "no_cache": no_cache,
+            },
             headers={"x-nsaas-origin-host": os.uname().nodename},
+        ).json()
+
+    # -- snapshots ---------------------------------------------------------
+    def check_snapshot(self, tree_hash: str) -> dict[str, Any]:
+        return self.post_json("/api/v1/snapshots/check", {"tree_hash": tree_hash})
+
+    def upload_snapshot(self, archive: Path, metadata: dict[str, str]) -> dict[str, Any]:
+        with archive.open("rb") as fh:
+            response = self._request(
+                "POST",
+                "/api/v1/snapshots",
+                params=metadata,
+                content=fh,
+                headers={"Content-Type": "application/zstd"},
+                timeout=600.0,
+            )
+        return response.json()
+
+    def upload_patch(self, tree_hash: str, patch: bytes) -> dict[str, Any]:
+        return self._request(
+            "POST", f"/api/v1/snapshots/{tree_hash}/patch", content=patch
         ).json()
 
     def experiment(self, exp_id: str) -> dict[str, Any]:

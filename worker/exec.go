@@ -30,6 +30,20 @@ type runningSlot struct {
 // process group and reports the outcome back to the control plane.
 func (a *Agent) handleStart(ctx context.Context, payload StartSlotPayload) {
 	plan := payload.RunPlan
+
+	// Build phase first: the slot cannot start until the workspace holds a
+	// compiled binary for this tree hash.
+	workspace := ""
+	if len(payload.BuildPlan.CompileCmd) > 0 {
+		a.sendEvent(SlotEvent{SlotID: payload.SlotID, State: "BUILDING"})
+		ws, err := a.prepareWorkspace(ctx, payload.SlotID, payload.BuildPlan, payload.SnapshotPath)
+		if err != nil {
+			a.failSlot(payload.SlotID, "build failed: "+err.Error())
+			return
+		}
+		workspace = ws
+	}
+
 	slotDir := filepath.Join(a.cfg.WorkDir, "slots", payload.SlotID)
 	if err := os.MkdirAll(slotDir, 0o755); err != nil {
 		a.failSlot(payload.SlotID, "cannot create slot dir: "+err.Error())
@@ -58,9 +72,9 @@ func (a *Agent) handleStart(ctx context.Context, payload StartSlotPayload) {
 	}
 	argv := make([]string, len(plan.Argv))
 	for i, arg := range plan.Argv {
-		argv[i] = substitute(arg, slotDir)
+		argv[i] = substitute(arg, slotDir, workspace)
 	}
-	cwd := substitute(plan.Cwd, slotDir)
+	cwd := substitute(plan.Cwd, slotDir, workspace)
 	if cwd == "" {
 		cwd = slotDir
 	}
@@ -85,13 +99,14 @@ func (a *Agent) handleStart(ctx context.Context, payload StartSlotPayload) {
 
 	env := os.Environ()
 	for k, v := range plan.Env {
-		env = append(env, k+"="+substitute(v, slotDir))
+		env = append(env, k+"="+substitute(v, slotDir, workspace))
 	}
 	env = append(env,
 		"NSAAS_SLOT_DIR="+slotDir,
 		"NSAAS_SLOT_ID="+payload.SlotID,
 		"NSAAS_GROUP_ID="+payload.GroupID,
 		"NSAAS_LEASE_ID="+payload.LeaseID,
+		"NSAAS_WORKSPACE="+workspace,
 	)
 
 	cmd := exec.Command(argv[0], argv[1:]...) //nolint:gosec // argv comes from the adapter's RunPlan
@@ -286,9 +301,13 @@ func killProcessGroup(pid int) {
 	_ = unix.Kill(pid, unix.SIGKILL)
 }
 
-func substitute(s, slotDir string) string {
+func substitute(s, slotDir, workspace string) string {
 	s = strings.ReplaceAll(s, "{SLOT_DIR}", slotDir)
-	s = strings.ReplaceAll(s, "{WORKSPACE}", slotDir)
+	if workspace != "" {
+		s = strings.ReplaceAll(s, "{WORKSPACE}", workspace)
+	} else {
+		s = strings.ReplaceAll(s, "{WORKSPACE}", slotDir)
+	}
 	return s
 }
 

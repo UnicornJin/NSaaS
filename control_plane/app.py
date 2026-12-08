@@ -18,6 +18,7 @@ from fastapi import Depends, FastAPI
 from control_plane import __version__
 from control_plane.api import client as client_api
 from control_plane.api import objects as objects_api
+from control_plane.api import snapshots as snapshots_api
 from control_plane.api import workers as workers_api
 from control_plane.api.deps import require_token
 from control_plane.config import Settings
@@ -28,7 +29,18 @@ from control_plane.store import ObjectStore
 logger = logging.getLogger("nsaas.app")
 
 
+def _configure_logging() -> None:
+    root = logging.getLogger()
+    if root.handlers:
+        return
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+
+
 def create_app(settings: Settings | None = None) -> FastAPI:
+    _configure_logging()
     settings = settings or Settings.from_env()
     if not settings.token and not settings.allow_insecure:
         raise RuntimeError(
@@ -39,6 +51,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     db = Database(settings.db_path)
     db.initialize()
+    db.reconcile_reservations()
     store = ObjectStore(settings.object_root, settings.store_floor_gb)
     service = ClusterService(db, store, settings)
     deployed_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
@@ -79,5 +92,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     protected = {"dependencies": [Depends(require_token)]}
     app.include_router(workers_api.router, prefix="/api/v1", **protected)
     app.include_router(objects_api.router, prefix="/api/v1", **protected)
+    app.include_router(snapshots_api.router, prefix="/api/v1", **protected)
     app.include_router(client_api.router, prefix="/api/v1", **protected)
     return app

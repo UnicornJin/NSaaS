@@ -45,6 +45,7 @@ class ExperimentSpec:
     defaults: dict[str, Any] = field(default_factory=dict)
     matrix: dict[str, list[Any]] = field(default_factory=dict)
     tasks: list[dict[str, Any]] = field(default_factory=list)
+    repo: str | None = None
     tree_hash: str = MOCK_TREE_HASH
     raw_yaml: str = ""
 
@@ -101,6 +102,7 @@ def parse_spec(text: str) -> ExperimentSpec:
         defaults=defaults,
         matrix=matrix,
         tasks=tasks,
+        repo=str(doc["repo"]) if doc.get("repo") else None,
         tree_hash=str(doc.get("tree_hash") or MOCK_TREE_HASH),
         raw_yaml=text,
     )

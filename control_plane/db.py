@@ -311,6 +311,29 @@ class Database:
     def get_node(self, node_id: str) -> sqlite3.Row | None:
         return self.query_one("SELECT * FROM nodes WHERE node_id=?", (node_id,))
 
+    def reconcile_reservations(self) -> None:
+        """Rebuild nodes.cpu_reserved/mem_reserved_mb from live slot rows.
+
+        Runs at startup so a crash between "lease reserved" and "slot finished"
+        can never leave phantom capacity behind.
+        """
+        with self._lock:
+            self._conn.execute(
+                "UPDATE nodes SET cpu_reserved=0, mem_reserved_mb=0"
+            )
+            self._conn.execute(
+                """UPDATE nodes SET
+                       cpu_reserved = COALESCE((
+                           SELECT SUM(s.cores) FROM task_slots s
+                           WHERE s.node_id = nodes.node_id
+                             AND s.status IN ('PENDING','RESERVED','BUILDING')), 0),
+                       mem_reserved_mb = COALESCE((
+                           SELECT SUM(s.mem_mb) FROM task_slots s
+                           WHERE s.node_id = nodes.node_id
+                             AND s.status IN ('PENDING','RESERVED','BUILDING')), 0)"""
+            )
+            self._conn.commit()
+
     def active_slot_counts(self) -> dict[str, int]:
         rows = self.query(
             """SELECT node_id, COUNT(*) AS n FROM task_slots
@@ -387,12 +410,15 @@ class Database:
         required_os: str,
         now: float,
         max_retries: int = 2,
+        status: str = "PENDING",
+        cached_from_id: str | None = None,
     ) -> None:
+        finished_at = now if status in {"CACHED", "SUCCEEDED", "FAILED"} else None
         self.execute(
             """INSERT INTO task_groups (group_id, exp_id, run_hash, params_json, seed,
                 gang_size, cores_per_slot, mem_mb_per_slot, required_fabric, required_os,
-                status, retry_count, max_retries, created_at)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                status, cached_from_id, retry_count, max_retries, created_at, finished_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 group_id,
                 exp_id,
@@ -404,10 +430,12 @@ class Database:
                 mem_mb_per_slot,
                 required_fabric,
                 required_os,
-                "PENDING",
+                status,
+                cached_from_id,
                 0,
                 max_retries,
                 now,
+                finished_at,
             ),
         )
 

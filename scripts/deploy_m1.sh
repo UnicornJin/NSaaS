@@ -124,7 +124,7 @@ done
 # ---------------------------------------------------------------------------
 install_worker() {
     local node="$1" roles="$2" tier="$3" fabrics="$4" reserve_cpu="$5" \
-          reserve_mem="$6" nice="$7" floor="$8" control_url="$9"
+          reserve_mem="$6" nice="$7" floor="$8" control_url="$9" max_streams="${10:-3}"
     local cfg
     cfg="$(mktemp)"
     cat > "$cfg" <<YAML
@@ -135,7 +135,7 @@ tier: $tier
 roles: [$roles]
 fabrics:
 $fabrics
-simulators: [mock]
+simulators: [mock, cmake, ns3, htsim]
 work_dir: ~/.local/nsaas/work
 reserve_cpu: $reserve_cpu
 reserve_mem_mb: $reserve_mem
@@ -144,9 +144,12 @@ nice_level: $nice
 control_port: 8099
 heartbeat_sec: 5
 poll_wait_sec: 20
+max_build_streams: $max_streams
+build_lock_wait_sec: 1800
+build_timeout_sec: 3600
 YAML
 
-    log "installing worker on $node (tier=$tier, reserve=${reserve_cpu}c/${reserve_mem}MB, floor=${floor}GB)"
+    log "installing worker on $node (tier=$tier, reserve=${reserve_cpu}c/${reserve_mem}MB, floor=${floor}GB, streams=$max_streams)"
     # Stop first: replacing a running binary fails with ETXTBSY.
     ssh "$node" 'systemctl --user stop nsaas-worker.service 2>/dev/null || true; mkdir -p ~/.local/bin ~/.config/nsaas ~/.local/nsaas/work'
     scp -q dist/nsaas-worker-linux-amd64 "$node:.local/bin/nsaas-worker"
@@ -181,18 +184,18 @@ REMOTE
 install_worker "node-a" "control, worker" "stable" \
 "  rack-lan: 198.51.100.1
   tailscale: 192.0.2.10" \
-    4 8192 0 50 "http://127.0.0.1:$CONTROL_PORT"
+    4 8192 0 50 "http://127.0.0.1:$CONTROL_PORT" 3
 
 # node-b: worker, 100 GbE rack-lan on 198.51.100.2, talks to the control plane over rack-lan
 install_worker "node-b" "worker" "stable" \
 "  rack-lan: 198.51.100.2
   tailscale: 192.0.2.11" \
-    0 1024 0 50 "http://198.51.100.1:$CONTROL_PORT"
+    0 1024 0 50 "http://198.51.100.1:$CONTROL_PORT" 3
 
 # node-c: tailscale only (isolated L2), desktop headroom reserved
 install_worker "node-c" "worker" "stable" \
 "  tailscale: 192.0.2.12" \
-    4 8192 10 15 "http://$CONTROL_TS_IP:$CONTROL_PORT"
+    4 8192 10 15 "http://$CONTROL_TS_IP:$CONTROL_PORT" 1
 
 # ---------------------------------------------------------------------------
 # 5. local CLI configuration + smoke check

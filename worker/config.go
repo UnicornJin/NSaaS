@@ -31,6 +31,11 @@ type Config struct {
 	HeartbeatSec int `yaml:"heartbeat_sec"`
 	PollWaitSec  int `yaml:"poll_wait_sec"`
 
+	// Incremental build workspaces.
+	MaxBuildStreams  int `yaml:"max_build_streams"`
+	BuildLockWaitSec int `yaml:"build_lock_wait_sec"`
+	BuildTimeoutSec  int `yaml:"build_timeout_sec"`
+
 	// Optional overrides; detected automatically when empty.
 	OS      string `yaml:"os"`
 	Arch    string `yaml:"arch"`
@@ -106,6 +111,15 @@ func LoadConfig(path string) (Config, error) {
 	}
 	if cfg.DiskFloorGB <= 0 {
 		cfg.DiskFloorGB = 50
+	}
+	if cfg.MaxBuildStreams <= 0 {
+		cfg.MaxBuildStreams = 3
+	}
+	if cfg.BuildLockWaitSec <= 0 {
+		cfg.BuildLockWaitSec = 1800
+	}
+	if cfg.BuildTimeoutSec <= 0 {
+		cfg.BuildTimeoutSec = 3600
 	}
 	cfg.ControlURL = strings.TrimRight(cfg.ControlURL, "/")
 	return cfg, nil

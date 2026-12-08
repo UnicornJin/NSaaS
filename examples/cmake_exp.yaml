@@ -1,0 +1,20 @@
+# Milestone 2 acceptance experiment (multi-TU CMake fixture).
+#
+# Exercises: source snapshot upload -> per-stream incremental workspace ->
+# Ninja-only-changed-TU rebuild -> run_hash result cache.
+#
+#   nsaas submit examples/cmake_exp.yaml --repo examples/cmake_proj --stream stream-a
+name: m2-cmake-fixture
+sim_type: cmake
+repo: examples/cmake_proj
+build_profile: Release
+seed: 3
+defaults:
+  cores: 1
+  mem_mb: 0
+  target: simrun
+matrix:
+  tag: [fast, slow]
+  run_args:
+    - ["--n", "1"]
+    - ["--n", "200"]

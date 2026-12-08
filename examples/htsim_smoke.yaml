@@ -1,0 +1,24 @@
+# Milestone 2 htsim adapter smoke experiment.
+#
+# htsim is not installed on this cluster yet; this file documents the expected
+# interface and is exercised by adapters tests (rendering + metric parsing).
+#
+#   nsaas submit examples/htsim_smoke.yaml --repo ~/htsim --stream manual:htsim
+name: m2-htsim-smoke
+sim_type: htsim
+build_profile: datacenter
+seed: 9
+defaults:
+  cores: 2
+  mem_mb: 2048
+  binary: htsim_roce
+  subdir: datacenter
+  build_dir: build
+  topo_lines:
+    - "1 2 100G"
+    - "2 3 100G"
+  cm_lines:
+    - "1 2 0.5"
+    - "2 3 0.5"
+tasks:
+  - { tag: htsim-roce }

@@ -54,16 +54,33 @@ Every experiment moves through three immutable, content-addressed stages:
 
 ### 2.1 Codebase Layer (`SourceSnapshot`)
 - Researchers edit simulator source code continuously without committing every test.
-- `nsaas submit` computes a deterministic `tree_hash = sha256(tracked_HEAD + working_diff + untracked_src_files)` using the simulator adapter's include/exclude rules (excluding `build/`, `target/`, `.git/`, result traces).
-- Packs source into `src_<tree_hash>.tar.zst` and uploads to Control Plane Object Store (skipped if `tree_hash` already exists).
-- Records provenance metadata: `origin_host`, `origin_path`, `git_branch`, `git_commit`, `dirty_patch_path`, and **`stream_key`** (default: `<origin_host>:<git_branch>`, overridable via `--stream`).
+- `nsaas submit --repo <dir>` walks the tree with the adapter's `FingerprintSpec` (include/exclude globs) and computes
+  `tree_hash = sha256( sorted(relpath, size, sha256(content)) )` over that filtered file set. Because the walk reads the
+  working tree, it covers Git-tracked files, uncommitted modifications **and** untracked source files by construction.
+  Always excluded: `.git/`, `build/`, `cmake-cache/`, `target/`, `__pycache__/`, object/archive files and result traces;
+  adapters add their own patterns (e.g. ns-3 excludes `*.pcap` / `*.xml`).
+- Packs the same filtered set into `snapshots/<tree_hash>.tar.zst` (deterministic tar, fixed mtime/ownership) and uploads
+  it only if `POST /api/v1/snapshots/check` reports it missing — identical sources are "uploaded" in one round trip.
+- Records provenance: `origin_host`, `origin_path`, `git_branch`, `git_commit`, optional `snapshots/<tree_hash>.dirty.patch`
+  (`git diff HEAD --binary -- .`, scoped to the repo root), and **`stream_key`** (default `<origin_host>:<git_branch>`,
+  overridable via `--stream`).
 
 ### 2.2 Build Layer (`BuildStrategy` & `BuildArtifact`)
 Two build strategies are supported per adapter:
-1. **`on_worker_incremental`** (Default for `ns-3`, `htsim`):
-   - Worker fetches `src_<tree_hash>.tar.zst`.
-   - Syncs changed files into a persistent workspace keyed by `(repo_id, stream_key, build_profile)` (LRU-pruned, default keep 3 streams per repo) while preserving `build/` or `cmake-cache/`.
-   - Acquires a file lock (`flock`) on the workspace and executes `BuildPlan.compile_cmd` (e.g., Ninja/Make incremental build).
+1. **`on_worker_incremental`** (Default for `cmake`, `ns-3`, `htsim`):
+   - Worker fetches `snapshots/<tree_hash>.tar.zst` (cached locally under `<work_dir>/cache/snapshots/`, unique temp
+     files so concurrent slots can fetch the same tree safely).
+   - Workspace layout: `<work_dir>/workspaces/<repo_id>/<stream_key>/<build_profile>/`; the advisory lock lives outside the
+     workspace at `<work_dir>/locks/<repo_id>/<stream_key>.<build_profile>.lock` so a sync can never delete it.
+   - Acquires an exclusive `flock(2)` (`golang.org/x/sys/unix.Flock`, `LOCK_EX`, retried up to `build_lock_wait_sec`), then:
+     1. short-circuits when `.nsaas/build.json` already names this `tree_hash` (another slot on this node built it),
+     2. extracts the snapshot into a **per-attempt unique** temp directory and merges it into the workspace by comparing
+        size + SHA-256 per file — unchanged files keep their inode and **mtime** (so Ninja/CMake do not rebuild them),
+     3. deletes files that disappeared from the snapshot, never touching `preserve_paths`,
+     4. runs `BuildPlan.compile_cmd` in the workspace (process group isolated, `Pdeathsig=SIGKILL` on Linux) and uploads
+        the log to `builds/<repo>/<stream>/<profile>/<node>/<tree>.log`.
+   - LRU: after a build, workspaces under `<repo_id>` are pruned to `max_build_streams` (3 on node-a/node-b, 1 on
+     node-c), least-recently-used first, never the workspace just built.
 2. **`builder_distribute`** (Default for `days` Rust release builds):
    - Control Plane selects one high-CPU `stable` worker matching `(os, arch, libc_sig)` to compile once.
    - Worker packages binary output into `artifact_<build_hash>.tar.zst` and uploads to Object Store.
@@ -248,9 +265,10 @@ class SimulatorAdapter(Protocol):
 ```
 
 ### Simulator-Specific Notes
-- **`mock`** (Milestone 1): Runs a simple shell/binary test command, supports configurable sleep, memory allocation, exit codes, and `gang_size > 1` TCP echo/barrier verification to test Gang scheduling without compiling heavy C++/Rust code.
-- **`ns3`** (Milestone 2): `on_worker_incremental`, preserves `build/` and `cmake-cache/`. `materialize_slot` generates parameter flags or config files and runs the compiled target binary directly from `{WORKSPACE}/build/...` with isolated output directory `{SLOT_DIR}`.
-- **`htsim`** (Milestone 2): `on_worker_incremental`, selects sub-binary (e.g., `htsim_roce`, `htsim_ndp`), writes generated `.topo` / `.cm` files into `files_to_write`.
+- **`mock`** (Milestone 1): Runs a simple shell/binary test command, supports configurable sleep, memory allocation, exit codes, and `gang_size > 1` TCP echo/barrier verification to test Gang scheduling without compiling heavy C++/Rust code. Its `BuildPlan.compile_cmd` is **empty**, which tells the worker to skip the build phase entirely.
+- **`cmake`** (Milestone 2): Generic multi-translation-unit CMake C++ project (`cmake -S . -B build -G Ninja` + `cmake --build build -j N`, `preserve_paths=["build"]`). Used by the M2 acceptance fixture and available for hand-written simulators.
+- **`ns3`** (Milestone 2): `on_worker_incremental`, preserves `build/` and `cmake-cache/`. Build runs `./ns3 configure` **only when `build/` is absent**, then `./ns3 build -j N` (falls back to `python3 ./ns3` when the wrapper is not executable). `materialize_slot` runs the compiled binary from `{WORKSPACE}/<binary>` (default `build/<target>`) with `cwd={SLOT_DIR}`, turning `attributes` into `--Key=value` flags. A `build_profile: cmake` escape hatch drives the same tree through plain CMake when the ns-3 wrapper is missing.
+- **`htsim`** (Milestone 2): `on_worker_incremental` over Makefiles (`make -jN <subdir>`), selects the sub-binary (`htsim_roce`, `htsim_ndp`, ...) located at `{WORKSPACE}/<subdir>/<build_dir>/<binary>`, renders `.topo` / `.cm` configuration into `files_to_write`, and passes `-topo/-cm/-seed` flags in `{SLOT_DIR}`.
 - **`days`** (Milestone 3): `builder_distribute` (Rust `cargo build --release`, with optional fallback to `on_worker_incremental`). Supports both single-node multi-threaded (`gang_size=1, cores_per_slot=N`) and cross-node distributed (`gang_size=K`, injecting `ClusterManifest` rank & peer `ip:port` table into TOML config via `files_to_write`).
 
 ---
@@ -295,8 +313,14 @@ Scheduling is **Control-Plane driven** (centralized matching + worker command po
 ### Client & Cluster Management Endpoints
 - `GET  /api/v1/cluster/version` — Returns `{deployed_commit, deployed_at, api_version}` for safe Git fast-forward deploy checks.
 - `GET  /api/v1/cluster/nodes` — List all nodes, tiers, fabrics, live utilization.
-- `POST /api/v1/snapshots/check` / `POST /api/v1/snapshots` — Dedup check & upload source tarball.
-- `POST /api/v1/experiments` — Submit parsed `exp.yaml`, expand parameter matrix, check `run_hash` cache, enqueue `TaskGroup`s.
+- `POST /api/v1/snapshots/check` — `{tree_hash}` → `{exists, object_path, snapshot}` dedup probe.
+- `POST /api/v1/snapshots` — streamed `snapshots/<tree_hash>.tar.zst` upload with provenance query params
+  (`repo_id`, `sim_type`, `stream_key`, `origin_host`, `origin_path`, `git_branch`, `git_commit`); idempotent.
+- `POST /api/v1/snapshots/{tree_hash}/patch` — optional `git diff HEAD` blob stored as `snapshots/<tree_hash>.dirty.patch`.
+- `POST /api/v1/experiments` — Submit parsed `exp.yaml` (body: `spec_yaml`, optional `tree_hash`, `stream_key`,
+  `build_profile`, `no_cache`), expand the parameter matrix, apply the `run_hash` cache, enqueue `TaskGroup`s.
+  Cache hit → group created as `CACHED` with `cached_from_id` pointing at the successful ancestor; `nsaas pull`
+  resolves that chain so cached experiments still export metrics and archives.
 - `GET  /api/v1/experiments/{exp_id}` — Detailed status, progress counts, aggregated metrics.
 - `POST /api/v1/experiments/{exp_id}/cancel` — Cancel pending & abort running groups.
 - `GET  /api/v1/slots/{slot_id}/logs` — Fetch or tail stdout/stderr logs.

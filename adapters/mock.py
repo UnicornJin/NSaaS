@@ -92,13 +92,14 @@ class MockAdapter:
         )
 
     def make_build_plan(self, snapshot: SnapshotMeta, profile: str, jobs: int) -> BuildPlan:
+        # No build step: an empty compile_cmd tells the worker to skip BUILDING.
         return BuildPlan(
             strategy="on_worker_incremental",
             repo_id=snapshot.repo_id,
             tree_hash=snapshot.tree_hash,
             stream_key=snapshot.stream_key,
             build_profile=profile,
-            compile_cmd=["true"],
+            compile_cmd=[],
             preserve_paths=[],
             artifact_globs=[],
         )

@@ -43,7 +43,7 @@ def test_run_hash_is_stable_and_param_sensitive() -> None:
 
 def test_unknown_simulator_rejected() -> None:
     with pytest.raises(SpecError):
-        parse_spec("name: x\nsim_type: ns3\nmatrix:\n  tag: [a]\n")
+        parse_spec("name: x\nsim_type: ns4\nmatrix:\n  tag: [a]\n")
 
 
 def test_invalid_matrix_shape_rejected() -> None:

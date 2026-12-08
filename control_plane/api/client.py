@@ -11,7 +11,7 @@ import time
 import zipfile
 from typing import Any
 
-from adapters.registry import UnknownSimulator, get_adapter
+from adapters.registry import UnknownSimulator
 from fastapi import APIRouter, HTTPException, Query, Request, status
 from fastapi.responses import PlainTextResponse, Response
 from pydantic import BaseModel
@@ -25,13 +25,7 @@ from control_plane.models import (
     NodeStateRequest,
 )
 from control_plane.service import UnknownNode
-from control_plane.spec import (
-    SpecError,
-    compute_run_hash,
-    expand_params,
-    parse_spec,
-    validate_params,
-)
+from control_plane.spec import MOCK_TREE_HASH, SpecError, parse_spec
 
 logger = logging.getLogger("nsaas.api.client")
 
@@ -41,6 +35,10 @@ router = APIRouter(tags=["cluster"])
 class ExperimentSubmit(BaseModel):
     spec_yaml: str
     name: str | None = None
+    tree_hash: str | None = None
+    stream_key: str | None = None
+    build_profile: str | None = None
+    no_cache: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -95,51 +93,34 @@ def set_node_state(node_id: str, body: NodeStateRequest, request: Request) -> No
 @router.post("/experiments", response_model=ExperimentSubmitResponse, status_code=status.HTTP_201_CREATED)
 def submit_experiment(body: ExperimentSubmit, request: Request) -> ExperimentSubmitResponse:
     db = request.app.state.db
-
+    service = request.app.state.service
     try:
         spec = parse_spec(body.spec_yaml)
-        combos = expand_params(spec)
-        for params in combos:
-            validate_params(spec.sim_type, params)
+        tree_hash = body.tree_hash or (MOCK_TREE_HASH if spec.sim_type == "mock" else None)
+        if tree_hash is None:
+            raise SpecError(
+                f"{spec.sim_type} experiments need a source snapshot: pass tree_hash from "
+                "`POST /api/v1/snapshots`"
+            )
+        if spec.sim_type != "mock" and db.query_one(
+            "SELECT 1 FROM snapshots WHERE tree_hash=?", (tree_hash,)
+        ) is None:
+            raise SpecError(f"unknown snapshot {tree_hash[:12]}; upload it first")
+        exp_id, count, cached = service.submit_experiment(
+            spec=spec,
+            raw_yaml=body.spec_yaml,
+            tree_hash=tree_hash,
+            stream_key=body.stream_key or spec.stream_key,
+            build_profile=body.build_profile or spec.build_profile,
+            name=body.name or spec.name,
+            created_by_host=request.headers.get("x-nsaas-origin-host") or _client_host(request),
+            no_cache=body.no_cache,
+        )
     except (SpecError, UnknownSimulator, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from None
-    if not combos:
-        raise HTTPException(status_code=400, detail="experiment expands to zero tasks")
-
-    now = time.time()
-    exp_id = f"exp_{int(now)}_{_rand_suffix()}"
-    name = body.name or spec.name
-    db.create_experiment(
-        exp_id=exp_id,
-        name=name,
-        sim_type=spec.sim_type,
-        tree_hash=spec.tree_hash,
-        stream_key=spec.stream_key,
-        build_profile=spec.build_profile,
-        spec_yaml=body.spec_yaml,
-        created_by_host=request.headers.get("x-nsaas-origin-host") or _client_host(request),
-        now=now,
+    return ExperimentSubmitResponse(
+        exp_id=exp_id, group_count=count, groups_pending=count - cached
     )
-
-    adapter = get_adapter(spec.sim_type)
-    for params in combos:
-        resources = adapter.plan_resources(params)
-        group_id = f"grp_{_rand_suffix()}"
-        db.create_group(
-            group_id=group_id,
-            exp_id=exp_id,
-            run_hash=compute_run_hash(spec.sim_type, spec.tree_hash, spec.build_profile, params, spec.seed),
-            params=params,
-            seed=spec.seed,
-            gang_size=resources.gang_size,
-            cores_per_slot=resources.cores_per_slot,
-            mem_mb_per_slot=resources.mem_mb_per_slot,
-            required_fabric=resources.required_fabric,
-            required_os=resources.required_os,
-            now=now,
-        )
-    logger.info("experiment %s submitted with %d groups", exp_id, len(combos))
-    return ExperimentSubmitResponse(exp_id=exp_id, group_count=len(combos), groups_pending=len(combos))
 
 
 @router.get("/experiments/{exp_id}", response_model=ExperimentInfo)
@@ -228,14 +209,17 @@ def download_experiment(exp_id: str, request: Request) -> Response:
     archives: list[tuple[str, str]] = []
 
     for group in groups:
-        gd = db.group_dict(group)
+        source = _resolve_source(db, group)
+        gd = db.group_dict(source if source is not None else group)
+        gd_status = group["status"]
         metrics = gd.get("metrics") or {}
         summary["groups"].append(
             {
-                "group_id": gd["group_id"],
+                "group_id": group["group_id"],
                 "run_hash": gd["run_hash"],
                 "params": gd["params"],
-                "status": gd["status"],
+                "status": gd_status,
+                "cached_from_id": group["cached_from_id"],
                 "retry_count": gd["retry_count"],
                 "metrics": metrics,
                 "slots": [
@@ -254,7 +238,7 @@ def download_experiment(exp_id: str, request: Request) -> Response:
             per_slot = (metrics.get("slots") or {}).get(str(slot["rank"]), {})
             rows.append(
                 {
-                    "group_id": gd["group_id"],
+                    "group_id": group["group_id"],
                     "slot_id": slot["slot_id"],
                     "rank": slot["rank"],
                     "node_id": slot["node_id"],
@@ -294,6 +278,19 @@ def download_experiment(exp_id: str, request: Request) -> Response:
 # ---------------------------------------------------------------------------
 # helpers
 # ---------------------------------------------------------------------------
+def _resolve_source(db: Any, group: Any, _depth: int = 0) -> Any:
+    """Follow ``cached_from_id`` to the group that actually produced results."""
+    if _depth > 8:
+        return None
+    cached_from = group["cached_from_id"]
+    if not cached_from:
+        return group
+    parent = db.get_group(cached_from)
+    if parent is None:
+        return None
+    return _resolve_source(db, parent, _depth + 1)
+
+
 def _rand_suffix() -> str:
     import uuid
 

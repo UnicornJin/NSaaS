@@ -55,6 +55,7 @@ ignore = ["E501"]
 "cli/main.py" = ["B008"]
 # Object upload streams to disk on purpose; the handler is IO-bound per request.
 "control_plane/api/objects.py" = ["ASYNC240"]
+"control_plane/api/snapshots.py" = ["ASYNC240"]
 
 [tool.mypy]
 python_version = "3.12"

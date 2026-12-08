@@ -14,7 +14,7 @@ import tempfile
 import time
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 from adapters.registry import get_adapter
 
@@ -211,7 +211,7 @@ class ClusterService:
         reservation release and the node capacity refresh happen in *one*
         transaction — no window where the node looks both leased and free.
         """
-        holding = slot["status"] in {"PENDING", "RESERVED"}
+        holding = slot["status"] in self.HOLDING_SLOT_STATES
         with self.db.tx() as conn:
             if event.state == "RUNNING":
                 conn.execute(
@@ -439,6 +439,9 @@ class ClusterService:
             origin_path="/",
         )
         build_plan = adapter.make_build_plan(snapshot, experiment["build_profile"], int(group["cores_per_slot"]))
+        snapshot_path = ""
+        if build_plan.compile_cmd and experiment["tree_hash"] != "0" * 64:
+            snapshot_path = f"snapshots/{experiment['tree_hash']}.tar.zst"
 
         for slot in slots:
             node_row = self.db.get_node(slot["node_id"])
@@ -462,6 +465,7 @@ class ClusterService:
                     "slot_id": slot["slot_id"],
                     "lease_id": slot["lease_id"],
                     "group_id": group_id,
+                    "snapshot_path": snapshot_path,
                     "run_plan": run_plan.model_dump(),
                     "build_plan": build_plan.model_dump(),
                 },
@@ -473,9 +477,15 @@ class ClusterService:
     # =====================================================================
     # failure / cancellation
     # =====================================================================
+    HOLDING_SLOT_STATES: ClassVar[frozenset[str]] = frozenset({"PENDING", "RESERVED", "BUILDING"})
+
     def _release_holding(self, slot: Any) -> None:
-        """Free the reservation a slot holds (idempotent via slot status)."""
-        if slot["status"] in {"PENDING", "RESERVED"} and slot["node_id"]:
+        """Free the reservation a slot holds (idempotent via slot status).
+
+        BUILDING holds the reservation too: the node is busy compiling, so the
+        lease must survive until the slot RUNs or is released.
+        """
+        if slot["status"] in self.HOLDING_SLOT_STATES and slot["node_id"]:
             self.db.adjust_reservation(slot["node_id"], -int(slot["cores"]), -int(slot["mem_mb"]))
 
     def _abort_group(self, group: Any, now: float, status: str, reason: str | None = None) -> None:
@@ -509,7 +519,7 @@ class ClusterService:
                     {"slot_id": slot["slot_id"], "lease_id": slot["lease_id"], "reason": reason},
                     now,
                 )
-            if slot["status"] in {"PENDING", "RESERVED"} and slot["lease_id"]:
+            if slot["status"] in self.HOLDING_SLOT_STATES and slot["lease_id"]:
                 self.db.enqueue_command(
                     slot["node_id"], "RELEASE_LEASE", {"lease_id": slot["lease_id"]}, now
                 )
@@ -532,6 +542,87 @@ class ClusterService:
                 lease_deadline=None,
             )
             logger.warning("group %s requeued (%s), retry %d", group_id, reason, retry)
+
+    # =====================================================================
+    # submission (with run_hash cache)
+    # =====================================================================
+    def submit_experiment(
+        self,
+        *,
+        spec: Any,
+        raw_yaml: str,
+        tree_hash: str,
+        stream_key: str,
+        build_profile: str,
+        name: str,
+        created_by_host: str,
+        no_cache: bool = False,
+        max_retries: int = 2,
+    ) -> tuple[str, int, int]:
+        """Create an experiment, expand its matrix and apply the run_hash cache.
+
+        Returns ``(exp_id, group_count, cached_count)``.
+        """
+        from control_plane.spec import compute_run_hash, expand_params, validate_params
+
+        combos = expand_params(spec)
+        if not combos:
+            raise ValueError("experiment expands to zero tasks")
+        for params in combos:
+            validate_params(spec.sim_type, params)
+
+        adapter = get_adapter(spec.sim_type)
+        now = self.clock()
+        exp_id = new_id("exp")
+        self.db.create_experiment(
+            exp_id=exp_id,
+            name=name,
+            sim_type=spec.sim_type,
+            tree_hash=tree_hash,
+            stream_key=stream_key,
+            build_profile=build_profile,
+            spec_yaml=raw_yaml,
+            created_by_host=created_by_host,
+            now=now,
+        )
+
+        cached = 0
+        for params in combos:
+            resources = adapter.plan_resources(params)
+            run_hash = compute_run_hash(spec.sim_type, tree_hash, build_profile, params, spec.seed)
+            source = None
+            if not no_cache:
+                source = self.db.query_one(
+                    """SELECT group_id FROM task_groups
+                       WHERE run_hash=? AND status='SUCCEEDED'
+                       ORDER BY finished_at DESC LIMIT 1""",
+                    (run_hash,),
+                )
+            self.db.create_group(
+                group_id=new_id("grp"),
+                exp_id=exp_id,
+                run_hash=run_hash,
+                params=params,
+                seed=spec.seed,
+                gang_size=resources.gang_size,
+                cores_per_slot=resources.cores_per_slot,
+                mem_mb_per_slot=resources.mem_mb_per_slot,
+                required_fabric=resources.required_fabric,
+                required_os=resources.required_os,
+                now=now,
+                max_retries=max_retries,
+                status="CACHED" if source is not None else "PENDING",
+                cached_from_id=str(source["group_id"]) if source is not None else None,
+            )
+            if source is not None:
+                cached += 1
+
+        if cached == len(combos):
+            self.db.finish_experiment_if_done(exp_id, now)
+        logger.info(
+            "experiment %s submitted: %d groups (%d cached by run_hash)", exp_id, len(combos), cached
+        )
+        return exp_id, len(combos), cached
 
     def cancel_experiment(self, exp_id: str) -> int:
         now = self.clock()

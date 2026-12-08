@@ -286,3 +286,36 @@ def test_paused_node_not_scheduled(service: ClusterService, db: Database, clock:
     service.tick()
     assert db.get_group(group_id)["status"] == "PENDING"
     assert db.query_one("SELECT payload_json FROM worker_commands WHERE kind='SET_STATE'") is not None
+
+
+def test_cancel_during_build_releases_reservation(
+    service: ClusterService, db: Database, clock: FakeClock
+) -> None:
+    """BUILDING holds the lease; aborting it must give the capacity back."""
+    service.register(node_register())
+    exp_id, group_id = create_experiment(db, clock)
+    service.tick()
+    reserve = commands_of(db, "RESERVE_LEASE")[0]
+    service.lease_ack("node-a", LeaseAck(lease_id=reserve["lease_id"], accepted=True))
+    slot_id = commands_of(db, "START_SLOT")[0]["slot_id"]
+
+    service.slot_event("node-a", SlotEvent(slot_id=slot_id, state="BUILDING"))
+    assert db.get_slot(slot_id)["status"] == "BUILDING"
+    assert db.node_dict(db.get_node("node-a"))["cpu_reserved"] == 1
+
+    service.cancel_experiment(exp_id)
+    node = db.node_dict(db.get_node("node-a"))
+    assert node["cpu_reserved"] == 0
+    assert node["mem_reserved_mb"] == 0
+    assert db.get_group(group_id)["status"] == "CANCELLED"
+
+
+def test_startup_reconcile_clears_phantom_reservations(db: Database, clock) -> None:
+    db.upsert_node(node_register(), clock())
+    db.adjust_reservation("node-a", 6, 4096)
+    assert db.node_dict(db.get_node("node-a"))["cpu_reserved"] == 6
+
+    db.reconcile_reservations()
+    node = db.node_dict(db.get_node("node-a"))
+    assert node["cpu_reserved"] == 0
+    assert node["mem_reserved_mb"] == 0

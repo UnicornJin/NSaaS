@@ -14,14 +14,15 @@ import (
 
 // fakePlane records everything the agent reports.
 type fakePlane struct {
-	mu      sync.Mutex
-	events  []SlotEvent
-	acks    []LeaseAck
-	uploads map[string]string
+	mu        sync.Mutex
+	events    []SlotEvent
+	acks      []LeaseAck
+	uploads   map[string]string
+	downloads map[string][]byte
 }
 
 func newFakePlane() *fakePlane {
-	return &fakePlane{uploads: map[string]string{}}
+	return &fakePlane{uploads: map[string]string{}, downloads: map[string][]byte{}}
 }
 
 func (f *fakePlane) Register(context.Context, NodeRegister) error { return nil }
@@ -57,6 +58,19 @@ func (f *fakePlane) UploadObject(_ context.Context, objectPath, filePath string)
 	return nil
 }
 
+func (f *fakePlane) DownloadObject(_ context.Context, objectPath, destPath string) error {
+	f.mu.Lock()
+	payload, ok := f.downloads[objectPath]
+	f.mu.Unlock()
+	if !ok {
+		return os.ErrNotExist
+	}
+	if err := os.MkdirAll(filepath.Dir(destPath), 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(destPath, payload, 0o644)
+}
+
 func (f *fakePlane) states() []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -83,6 +97,10 @@ func testAgent(t *testing.T) (*Agent, *fakePlane) {
 		HeartbeatSec: 5,
 		PollWaitSec:  1,
 		ControlPort:  0,
+
+		MaxBuildStreams:  3,
+		BuildLockWaitSec: 60,
+		BuildTimeoutSec:  120,
 	}
 	plane := newFakePlane()
 	agent := NewAgent(cfg)

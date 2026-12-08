@@ -1,0 +1,17 @@
+# Milestone 2 ns-3 adapter smoke experiment (real ns-3.39 checkout).
+#
+# Only for validating BuildPlan rendering / configure detection; a full ns-3
+# build is far too slow for CI, so run it manually on node-b:
+#
+#   nsaas submit examples/ns3_smoke.yaml --repo ~/AI-ECN/simulator/ns-3.39 \
+#       --stream manual:ns3-smoke
+name: m2-ns3-smoke
+sim_type: ns3
+build_profile: default
+seed: 1
+defaults:
+  cores: 8
+  mem_mb: 4096
+  target: scratch/scratch-simulator
+tasks:
+  - { tag: ns3-one, target: scratch/scratch-simulator }

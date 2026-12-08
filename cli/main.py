@@ -9,8 +9,10 @@ from __future__ import annotations
 import io
 import json
 import os
+import shutil
 import sys
 import tarfile
+import tempfile
 import time
 import zipfile
 from pathlib import Path
@@ -18,7 +20,15 @@ from typing import Any
 
 import typer
 import zstandard
-from control_plane.spec import SpecError, expand_params, parse_spec
+from adapters.registry import UnknownSimulator, get_adapter
+from control_plane.snapshot import (
+    MAX_SNAPSHOT_BYTES,
+    compute_tree_hash,
+    git_metadata,
+    pack_snapshot,
+    working_diff,
+)
+from control_plane.spec import MOCK_TREE_HASH, SpecError, expand_params, parse_spec
 from rich.console import Console
 from rich.table import Table
 
@@ -82,9 +92,12 @@ def nodes_cmd() -> None:
 @app.command("submit")
 def submit_cmd(
     spec: Path = typer.Argument(..., exists=True, readable=True, help="path to exp.yaml"),
+    repo: Path = typer.Option(None, "--repo", help="source tree (default: exp.yaml `repo:` or cwd)"),
+    stream: str = typer.Option(None, "--stream", help="stream key (default <host>:<git-branch>)"),
+    no_cache: bool = typer.Option(False, "--no-cache", help="ignore the run_hash result cache"),
     name: str = typer.Option(None, "--name", help="override experiment name"),
 ) -> None:
-    """Expand an experiment matrix and submit it."""
+    """Fingerprint the source tree, upload a snapshot and submit the matrix."""
     text = spec.read_text(encoding="utf-8")
     try:
         parsed = parse_spec(text)
@@ -95,20 +108,100 @@ def submit_cmd(
     if not combos:
         _fail(SpecError("experiment expands to zero tasks"))
         return
+
+    tree_hash = MOCK_TREE_HASH
+    stream_key = stream or parsed.stream_key
+    snapshot_files: list[tuple[str, Path]] = []
+    root: Path | None = None
+    if parsed.sim_type != "mock":
+        root = Path(repo or parsed.repo or Path.cwd()).expanduser().resolve()
+        try:
+            adapter = get_adapter(parsed.sim_type)
+        except UnknownSimulator as exc:
+            _fail(exc)
+            return
+        try:
+            with console.status(f"fingerprinting {root} ..."):
+                tree_hash, snapshot_files = compute_tree_hash(root, adapter.fingerprint_rules())
+        except OSError as exc:
+            _fail(exc)
+            return
+        git = git_metadata(root)
+        stream_key = stream or f"{os.uname().nodename}:{git.get('git_branch') or 'nogit'}"
+
     console.print(
         f"[cyan]{parsed.name}[/cyan]: {len(combos)} task(s), sim=[bold]{parsed.sim_type}[/bold], "
-        f"seed={parsed.seed}"
+        f"seed={parsed.seed}, stream={stream_key}"
     )
+    if root is not None:
+        console.print(f"tree_hash=[bold]{tree_hash[:16]}[/bold]… ({len(snapshot_files)} source files)")
+
     with _api() as api:
+        if root is not None:
+            try:
+                _ensure_snapshot(api, tree_hash, root, snapshot_files, parsed, stream_key)
+            except (ApiError, OSError) as exc:
+                _fail(exc)
+                return
         try:
-            result = api.submit(text, name=name)
+            result = api.submit(
+                text,
+                name=name,
+                tree_hash=tree_hash if root is not None else None,
+                stream_key=stream_key,
+                no_cache=no_cache,
+            )
         except ApiError as exc:
             _fail(exc)
             return
+    pending = result["groups_pending"]
+    cached = result["group_count"] - pending
+    suffix = f" ({cached} cached by run_hash)" if cached else ""
     console.print(
-        f"submitted [bold green]{result['exp_id']}[/bold green] "
-        f"({result['group_count']} groups pending)"
+        f"submitted [bold green]{result['exp_id']}[/bold green] ({pending} groups pending{suffix})"
     )
+
+
+def _ensure_snapshot(
+    api: Api,
+    tree_hash: str,
+    root: Path,
+    files: list[tuple[str, Path]],
+    parsed: Any,
+    stream_key: str,
+) -> None:
+    check = api.check_snapshot(tree_hash)
+    if check.get("exists"):
+        console.print(f"snapshot {tree_hash[:12]} already on the cluster — upload skipped")
+        return
+    tmp_dir = Path(tempfile.mkdtemp(prefix="nsaas-snap-"))
+    archive = tmp_dir / f"{tree_hash}.tar.zst"
+    try:
+        size = pack_snapshot(files, archive)
+        if size > MAX_SNAPSHOT_BYTES:
+            raise ApiError(0, f"snapshot is {size / 1024**2:.0f} MiB; check the fingerprint excludes")
+        git = git_metadata(root)
+        api.upload_snapshot(
+            archive,
+            {
+                "tree_hash": tree_hash,
+                "repo_id": parsed.name,
+                "sim_type": parsed.sim_type,
+                "stream_key": stream_key,
+                "origin_host": os.uname().nodename,
+                "origin_path": str(root),
+                **{k: v for k, v in git.items() if v},
+            },
+        )
+        console.print(
+            f"uploaded snapshot {tree_hash[:12]} ({size / 1024:.0f} KiB zstd, {len(files)} files)"
+        )
+        patch = working_diff(root)
+        if patch:
+            api.upload_patch(tree_hash, patch)
+            console.print(f"uploaded dirty patch ({len(patch) / 1024:.0f} KiB)")
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 def _experiment_table(exp: dict[str, Any]) -> Table:
@@ -137,6 +230,7 @@ def _experiment_table(exp: dict[str, Any]) -> Table:
             "PENDING": "yellow",
             "LEASING": "yellow",
             "CANCELLED": "magenta",
+            "CACHED": "blue",
         }.get(group["status"], "white")
         table.add_row(
             group["group_id"][-8:],

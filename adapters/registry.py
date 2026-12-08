@@ -1,11 +1,23 @@
-"""Adapter registry. Milestone 1 ships ``mock`` only."""
+"""Adapter registry.
+
+``mock``      — Milestone 1 execution-only workload
+``cmake``     — generic CMake C++ projects (M2 fixtures, custom simulators)
+``ns3``       — ns-3 checkouts (``./ns3 configure`` + ``./ns3 build``)
+``htsim``     — Makefile-based htsim sub-binaries with ``.topo`` / ``.cm`` files
+"""
 
 from __future__ import annotations
 
 from adapters.base import SimulatorAdapter
+from adapters.cmake import CMakeAdapter
+from adapters.htsim import HTSimAdapter
 from adapters.mock import MockAdapter
+from adapters.ns3 import NS3Adapter
 
-_ADAPTERS: dict[str, SimulatorAdapter] = {MockAdapter().name: MockAdapter()}
+_ADAPTERS: dict[str, SimulatorAdapter] = {
+    adapter.name: adapter
+    for adapter in (MockAdapter(), CMakeAdapter(), NS3Adapter(), HTSimAdapter())
+}
 
 
 class UnknownSimulator(KeyError):

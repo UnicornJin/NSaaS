@@ -1,0 +1,11 @@
+#pragma once
+int mod_01();
+int mod_02();
+int mod_03();
+int mod_04();
+int mod_05();
+int mod_06();
+int mod_07();
+int mod_08();
+int mod_09();
+int mod_10();

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -22,6 +23,7 @@ type ControlPlane interface {
 	AckLease(ctx context.Context, nodeID string, ack LeaseAck) (LeaseAck, error)
 	SendSlotEvent(ctx context.Context, nodeID string, ev SlotEvent) error
 	UploadObject(ctx context.Context, objectPath, filePath string) error
+	DownloadObject(ctx context.Context, objectPath, destPath string) error
 }
 
 // Client is a minimal typed client for the NSaaS control plane.
@@ -135,11 +137,12 @@ type ReserveLeasePayload struct {
 
 // StartSlotPayload is the START_SLOT command body.
 type StartSlotPayload struct {
-	SlotID    string         `json:"slot_id"`
-	LeaseID   string         `json:"lease_id"`
-	GroupID   string         `json:"group_id"`
-	RunPlan   RunPlan        `json:"run_plan"`
-	BuildPlan map[string]any `json:"build_plan"`
+	SlotID       string    `json:"slot_id"`
+	LeaseID      string    `json:"lease_id"`
+	GroupID      string    `json:"group_id"`
+	SnapshotPath string    `json:"snapshot_path"`
+	RunPlan      RunPlan   `json:"run_plan"`
+	BuildPlan    BuildPlan `json:"build_plan"`
 }
 
 type SetStatePayload struct {
@@ -269,6 +272,38 @@ func (c *Client) UploadObject(ctx context.Context, objectPath, filePath string) 
 	}
 	_, _ = io.Copy(io.Discard, resp.Body)
 	return nil
+}
+
+// DownloadObject streams an object from the store into a local file.
+func (c *Client) DownloadObject(ctx context.Context, objectPath, destPath string) error {
+	req, err := http.NewRequestWithContext(
+		ctx, http.MethodGet, c.baseURL+"/api/v1/objects/"+trimLeadingSlash(objectPath), nil,
+	)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.token)
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return &httpStatusError{Code: resp.StatusCode, Body: string(raw)}
+	}
+	if err := os.MkdirAll(filepath.Dir(destPath), 0o755); err != nil {
+		return err
+	}
+	out, err := os.Create(destPath)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, resp.Body); err != nil {
+		_ = out.Close()
+		return err
+	}
+	return out.Close()
 }
 
 func trimLeadingSlash(path string) string {
