@@ -98,6 +98,12 @@ type SlotEvent struct {
 	ResultPath string `json:"result_path,omitempty"`
 	LogPath    string `json:"log_path,omitempty"`
 	Message    string `json:"message,omitempty"`
+
+	// Live resources reported with RUNNING so the control plane can release the
+	// lease reservation and refresh node capacity atomically.
+	CPUFree    *int   `json:"cpu_free,omitempty"`
+	MemFreeMB  *int64 `json:"mem_free_mb,omitempty"`
+	DiskFreeGB *int64 `json:"disk_free_gb,omitempty"`
 }
 
 // RunPlan mirrors control_plane.models.RunPlan.

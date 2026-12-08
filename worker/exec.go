@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -100,9 +99,9 @@ func (a *Agent) handleStart(ctx context.Context, payload StartSlotPayload) {
 	cmd.Env = env
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
-	// Process-group isolation invariant: every child gets its own pgid so a
-	// cancel/timeout can SIGKILL the whole tree.
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	// Process-group isolation invariant (plus Pdeathsig on Linux) so a
+	// cancel/timeout, or the worker dying, can never leak children.
+	cmd.SysProcAttr = sysProcAttr()
 
 	lease := a.takeLease(payload.LeaseID)
 	slot := &runningSlot{
@@ -143,7 +142,7 @@ func (a *Agent) handleStart(ctx context.Context, payload StartSlotPayload) {
 		}
 	}
 
-	a.sendEvent(payload.SlotID, "RUNNING", nil, "", "", "")
+	a.sendEvent(SlotEvent{SlotID: payload.SlotID, State: "RUNNING"})
 
 	waitCh := make(chan error, 1)
 	go func() { waitCh <- cmd.Wait() }()
@@ -224,28 +223,37 @@ func (a *Agent) handleStart(ctx context.Context, payload StartSlotPayload) {
 		state = "FAILED"
 	}
 	code := exitCode
-	a.sendEvent(payload.SlotID, state, &code, resultPath, logPath, reason)
+	a.sendEvent(SlotEvent{
+		SlotID:     payload.SlotID,
+		State:      state,
+		ExitCode:   &code,
+		ResultPath: resultPath,
+		LogPath:    logPath,
+		Message:    reason,
+	})
 }
 
 func (a *Agent) failSlot(slotID, message string) {
 	log.Printf("slot %s failed to start: %s", slotID, message)
 	code := -1
-	a.sendEvent(slotID, "FAILED", &code, "", "", message)
+	a.sendEvent(SlotEvent{SlotID: slotID, State: "FAILED", ExitCode: &code, Message: message})
 }
 
-func (a *Agent) sendEvent(slotID, state string, exitCode *int, resultPath, logPath, message string) {
+func (a *Agent) sendEvent(event SlotEvent) {
+	// A RUNNING report carries live resources so the control plane can free the
+	// lease reservation and refresh node capacity in the same transaction,
+	// closing the old "<=5s double-count / oversell" window.
+	if event.State == "RUNNING" {
+		if m, err := a.metrics(); err == nil {
+			event.CPUFree = &m.CPUFree
+			event.MemFreeMB = &m.MemFreeMB
+			event.DiskFreeGB = &m.DiskFreeGB
+		}
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	event := SlotEvent{
-		SlotID:     slotID,
-		State:      state,
-		ExitCode:   exitCode,
-		ResultPath: resultPath,
-		LogPath:    logPath,
-		Message:    message,
-	}
 	if err := a.client.SendSlotEvent(ctx, a.cfg.NodeID, event); err != nil {
-		log.Printf("slot %s: send event %s failed: %v", slotID, state, err)
+		log.Printf("slot %s: send event %s failed: %v", event.SlotID, event.State, err)
 	}
 }
 

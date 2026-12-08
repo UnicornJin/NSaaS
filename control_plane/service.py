@@ -184,11 +184,7 @@ class ClusterService:
             return
 
         if event.state in {"BUILDING", "RUNNING"}:
-            if slot["status"] not in {"RUNNING", "BUILDING"}:
-                self._release_holding(slot)
-                self.db.update_slot(slot["slot_id"], status=event.state, started_at=now)
-            if group["status"] == "LEASING":
-                self.db.update_group(group["group_id"], status="RUNNING", started_at=now, lease_deadline=None)
+            self._mark_slot_progress(slot, event, group, now)
             return
 
         if event.state in {"SUCCEEDED", "FAILED", "ABORTED"}:
@@ -207,6 +203,45 @@ class ClusterService:
             else:
                 self._abort_group(group, now, status="FAILED", reason=event.message)
             return
+
+    def _mark_slot_progress(self, slot: Any, event: SlotEvent, group: Any, now: float) -> None:
+        """BUILDING/RUNNING transition.
+
+        The RUNNING report carries the worker's freshly sampled capacity, so the
+        reservation release and the node capacity refresh happen in *one*
+        transaction — no window where the node looks both leased and free.
+        """
+        holding = slot["status"] in {"PENDING", "RESERVED"}
+        with self.db.tx() as conn:
+            if event.state == "RUNNING":
+                conn.execute(
+                    "UPDATE task_slots SET status='RUNNING', started_at=COALESCE(started_at, ?) WHERE slot_id=?",
+                    (now, slot["slot_id"]),
+                )
+            else:
+                conn.execute(
+                    "UPDATE task_slots SET status='BUILDING' WHERE slot_id=?", (slot["slot_id"],)
+                )
+            if holding and event.state == "RUNNING" and slot["node_id"]:
+                conn.execute(
+                    """UPDATE nodes SET cpu_reserved=MAX(0, cpu_reserved-?),
+                                       mem_reserved_mb=MAX(0, mem_reserved_mb-?)
+                       WHERE node_id=?""",
+                    (int(slot["cores"]), int(slot["mem_mb"]), slot["node_id"]),
+                )
+            if event.state == "RUNNING" and slot["node_id"] and event.cpu_free is not None:
+                conn.execute(
+                    """UPDATE nodes SET cpu_free=COALESCE(?, cpu_free),
+                                       mem_free_mb=COALESCE(?, mem_free_mb),
+                                       disk_free_gb=COALESCE(?, disk_free_gb)
+                       WHERE node_id=?""",
+                    (event.cpu_free, event.mem_free_mb, event.disk_free_gb, slot["node_id"]),
+                )
+            if group["status"] == "LEASING" and event.state == "RUNNING":
+                conn.execute(
+                    "UPDATE task_groups SET status='RUNNING', started_at=?, lease_deadline=NULL WHERE group_id=?",
+                    (now, group["group_id"]),
+                )
 
     def _merge_metrics(self, group: Any, slot_id: str, event: SlotEvent) -> None:
         slot = self.db.get_slot(slot_id)

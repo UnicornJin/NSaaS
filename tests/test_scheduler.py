@@ -42,6 +42,46 @@ def test_full_lease_lifecycle_success(service: ClusterService, db: Database, clo
     assert db.get_experiment(exp_id)["status"] == "COMPLETED"
 
 
+def test_running_event_releases_lease_and_refreshes_capacity(
+    service: ClusterService, db: Database, clock: FakeClock
+) -> None:
+    """RUNNING carries live resources: release + refresh must be atomic."""
+    service.register(node_register())
+    _, _group_id = create_experiment(db, clock)
+    service.tick()
+    reserve = commands_of(db, "RESERVE_LEASE")[0]
+    service.lease_ack("node-a", LeaseAck(lease_id=reserve["lease_id"], accepted=True))
+    slot_id = commands_of(db, "START_SLOT")[0]["slot_id"]
+
+    before = db.node_dict(db.get_node("node-a"))
+    assert before["cpu_reserved"] == 1
+
+    service.slot_event(
+        "node-a",
+        SlotEvent(
+            slot_id=slot_id,
+            state="RUNNING",
+            cpu_free=27,
+            mem_free_mb=111000,
+            disk_free_gb=390,
+        ),
+    )
+
+    node = db.node_dict(db.get_node("node-a"))
+    assert node["cpu_reserved"] == 0
+    assert node["mem_reserved_mb"] == 0
+    assert node["cpu_free"] == 27
+    assert node["mem_free_mb"] == 111000
+    assert node["disk_free_gb"] == 390
+    assert db.get_slot(slot_id)["status"] == "RUNNING"
+
+    # A duplicate RUNNING must not release the reservation twice.
+    service.slot_event("node-a", SlotEvent(slot_id=slot_id, state="RUNNING", cpu_free=27))
+    node = db.node_dict(db.get_node("node-a"))
+    assert node["cpu_reserved"] == 0
+    assert node["mem_reserved_mb"] == 0
+
+
 def test_metrics_extracted_from_result_archive(
     service: ClusterService, db: Database, store, clock: FakeClock
 ) -> None:

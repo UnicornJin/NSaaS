@@ -151,6 +151,11 @@ class SlotEvent(BaseModel):
     result_path: str | None = None
     log_path: str | None = None
     message: str | None = None
+    # Reported with RUNNING so the lease reservation can be released and the
+    # node's live capacity refreshed in the same transaction.
+    cpu_free: int | None = None
+    mem_free_mb: int | None = None
+    disk_free_gb: int | None = None
 
 
 # ---------------------------------------------------------------------------
