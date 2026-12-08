@@ -259,10 +259,12 @@ class BuildPlan(BaseModel):
     tree_hash: str
     stream_key: str
     build_profile: str
-    compile_cmd: list[str]            # executed in workspace dir
+    compile_cmd: list[str]            # executed in workspace dir ([] = no build)
     env: dict[str, str] = {}
     preserve_paths: list[str] = []    # e.g., ["build", "cmake-cache"] or ["target"]
     artifact_globs: list[str] = []    # files to tar up if strategy == builder_distribute
+    build_cores: int = 4              # reservation the builder needs (declared by adapter)
+    build_mem_mb: int = 2048
 
 class RunPlan(BaseModel):
     argv: list[str]                   # supports placeholders: {WORKSPACE}, {SLOT_DIR}
@@ -393,6 +395,52 @@ Scheduling is **Control-Plane driven** (centralized matching + worker command po
   4. Pushes updates over Tailscale SSH to `node-a` (Control Plane) and registered workers, restarts user services, and verifies `/healthz` + heartbeat recovery.
 
 ---
+
+## 7.1 Operations: enrollment, deployment, GC, live logs, dashboard
+
+### Enrollment (`nsaas join`)
+- Probes `os` / `arch` / `libc_sig`, writes `~/.nsaas/config.yaml` (CLI) and
+  `~/.local/nsaas/worker.yaml` (worker), then installs a **user** service:
+  `systemd --user` on Linux, `launchd` (`~/Library/LaunchAgents/com.nsaas.worker.plist`)
+  on macOS. `nsaas worker uninstall` removes it.
+- The worker binary is downloaded from the control plane
+  (`GET /api/v1/cluster/worker-binary?os&arch`, backed by `binaries/nsaas-worker-<os>-<arch>`
+  in the object store), so a new machine needs neither Go nor this repo.
+
+### Deployment (`nsaas cluster deploy`)
+1. Guard: `GET /api/v1/cluster/version` → `git merge-base --is-ancestor <deployed> HEAD`
+   must succeed; dirty worktrees are refused. `--force` / `--allow-dirty` bypass with warnings.
+2. Cross-compile every registered `(os, arch)` (`CGO_ENABLED=0`) and upload the binaries.
+3. `rsync` sources to the control host, `uv sync`, restart the control plane with the new
+   `NSAAS_DEPLOYED_COMMIT`, wait for `/healthz`.
+4. Rolling workers: `PAUSE` → wait for the local control port to report no running slots
+   (`--drain-timeout`) → push binary → restart service → wait for a fresh heartbeat with the
+   expected `agent_version` → `RESUME`. macOS workers are left to `nsaas join`/launchd.
+
+### Storage GC
+- `POST /api/v1/cluster/gc` (`nsaas gc`, plus a 6-hour background sweep):
+  `keep_days` retention **or** an `80 GiB` free-space watermark, oldest first.
+- **Hard invariant**: snapshots referenced by a non-terminal experiment, artifacts pinned by
+  an unfinished group, and any `BUILDING` artifact are never deleted (dry-run reports them as
+  `protected`).
+- Workers GC locally: successful slot directories are removed right after results upload,
+  the newest `keep_failed_slots` failed directories are kept for debugging, and artifact
+  caches are LRU-capped by `max_cached_artifacts`.
+
+### Live logs
+- The worker tails `stdout.log` / `stderr.log` and pushes `<=64 KiB` chunks every ~2 s to
+  `POST /api/v1/workers/{node_id}/slots/{slot_id}/log_chunk`, with a final drain before the
+  terminal event.
+- The control plane appends to `<data_dir>/slot_logs/<slot_id>/<stream>.log`.
+  `GET /api/v1/slots/{slot_id}/logs?offset=N` returns
+  `{offset, next_offset, data, status}`; without `offset` it returns plain text (archived
+  slots fall back to the object store). `nsaas logs -f` polls until the slot is terminal.
+
+### Dashboard
+- `GET /` serves a single self-contained `control_plane/web/index.html` (no npm/Node).
+  The page stores the bearer token in `localStorage` and calls `/api/v1/*` directly:
+  cluster tiles, node capacity cards, experiment table and a drawer with groups/slots,
+  extracted metrics and live per-slot logs.
 
 ## 8. Milestone Roadmap
 

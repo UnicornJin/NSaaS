@@ -1,1 +1,137 @@
-# NSaaS
+# NSaaS — Network Simulator as a Service
+
+Distributed **build-and-execute** platform for network simulators (`ns-3`, `htsim`, `days`,
+plus a `mock` workload) across a heterogeneous Tailscale cluster.
+
+- **Control Plane** (Python/FastAPI + SQLite WAL): experiments, gang scheduling, artifact
+  single-flight builds, object store, GC, live log aggregation, read-only dashboard.
+- **Worker** (Go, static, zero CGO): simulator-agnostic executor. It only ever receives
+  declarative `BuildPlan` / `RunPlan` payloads, runs them in isolated process groups and
+  ships logs, results and artifacts back.
+- **CLI** (`nsaas`): submit / watch / logs / pull / gc / join / cluster deploy.
+
+```
+workspace host (dev, ephemeral) ──Tailscale──┐
+                                         │
+node-a  (control + worker, stable) ─────┤   rack-lan 198.51.100.0/24 (100 GbE)
+node-b  (worker, stable) ───────────────┘   node-a ↔ node-b only
+node-c (worker, stable, tailscale only)
+```
+
+---
+
+## 1. Prerequisites
+
+| Where | Needs |
+| :--- | :--- |
+| Any machine using the CLI | `uv` (Python 3.12 is provisioned by `uv`) |
+| Control plane host | `uv`, password-less SSH from the dev machine |
+| Building/deploying | `go` ≥ 1.22, `rsync`, `ssh` |
+| Workers | nothing but the binary (downloaded by `nsaas join`); `cargo`/`cmake`/`ninja` only for the simulators you actually run |
+
+```sh
+cd ~/nsaas
+uv sync                 # creates .venv with fastapi, typer, pyarrow, …
+uv run nsaas --help
+```
+
+## 2. Join a machine (dev or worker)
+
+```sh
+# dev-only client
+uv run nsaas join --control http://node-a:8080 --token "$NSAAS_TOKEN" --role dev
+
+# compute node: probes os/arch/libc, writes ~/.local/nsaas/worker.yaml,
+# downloads the matching worker binary from the control plane and installs
+# systemd --user (Linux) or launchd (macOS)
+uv run nsaas join --control http://node-a:8080 --token "$NSAAS_TOKEN" \
+  --role dev,worker --tier ephemeral \
+  --fabric tailscale=192.0.2.13 \
+  --simulators mock --reserve-cpu 2 --reserve-mem 4096 \
+  --disk-floor 10 --nice 10
+
+uv run nsaas worker uninstall     # removes the unit/plist
+```
+
+Config lands in `~/.nsaas/config.yaml` (CLI) and `~/.local/nsaas/worker.yaml` (worker).
+
+## 3. Run an experiment
+
+```sh
+# 1. describe it (matrix or explicit task list)
+cat examples/mock_exp.yaml
+
+# 2. submit: fingerprints the repo, uploads the snapshot once, expands the matrix
+uv run nsaas submit examples/mock_exp.yaml
+
+# 3. watch / inspect
+uv run nsaas status <exp_id>
+uv run nsaas watch  <exp_id>
+uv run nsaas logs <slot_id> -f            # live tail until the slot finishes
+uv run nsaas logs --build <build_hash>    # compile log of a builder_distribute artifact
+
+# 4. download results (archives + metrics.csv + metrics.parquet)
+uv run nsaas pull <exp_id> -o results/
+```
+
+Editing source and re-submitting with the same `--stream` reuses the worker's incremental
+workspace (only changed translation units recompile); re-submitting an unchanged tree hits
+the `run_hash` result cache unless you pass `--no-cache`.
+
+```python
+import pyarrow.parquet as pq
+df = pq.read_table("results/<exp>/metrics.parquet").to_pandas()
+df.groupby("param_tag")["metric_mbps"].describe()
+```
+
+## 4. Deploy framework changes
+
+```sh
+git commit -am "my change"
+uv run nsaas cluster deploy            # guarded + rolling
+```
+
+The deploy refuses to run when the local `HEAD` is **behind or diverged** from the deployed
+commit, or when the working tree is dirty (override with `--force` / `--allow-dirty`). It then
+cross-compiles `linux/amd64` + `darwin/arm64` workers, uploads them for `nsaas join`, syncs
+sources to the control host, restarts the control plane and rolls every Linux worker
+(`PAUSE → drain → push → restart → verify → RESUME`).
+
+## 5. Dashboard
+
+Open `http://node-a:8080/` in a browser and paste the cluster bearer token (kept in
+`localStorage`). It refreshes every 3 s and shows node capacity, experiment progress and a
+per-slot live log view. The page is read-only and needs no build tooling.
+
+## 6. Storage hygiene
+
+```sh
+uv run nsaas gc --dry-run                 # what would be reclaimed
+uv run nsaas gc                           # retention window / watermark eviction
+uv run nsaas gc --keep-days 7 --floor-gb 100
+```
+
+Snapshots and artifacts referenced by a live experiment (or a `BUILDING` artifact) are never
+deleted. The control plane also sweeps every 6 h (`NSAAS_GC_INTERVAL_SEC`).
+
+## 7. Repository layout
+
+```
+control_plane/   FastAPI app, SQLite WAL, scheduler, GC, log spool, web/index.html
+adapters/        mock, cmake, ns3, htsim, days  (BuildPlan/RunPlan + metric parsing)
+cli/             Typer CLI, join/deploy helpers
+worker/          Go worker (executor, builder, artifact cache, log streaming, GC)
+docs/            cluster probe report and raw evidence
+examples/        mock/cmake/ns3/htsim/days experiment specs and fixtures
+scripts/         deploy wrapper (forwards to `nsaas cluster deploy`)
+tests/           pytest suite for the control plane + adapters
+```
+
+## 8. Troubleshooting
+
+| Symptom | Check |
+| :--- | :--- |
+| nodes missing | `uv run nsaas nodes`; on the node `journalctl --user -u nsaas-worker -n 50` / `tail ~/.local/nsaas/logs/worker.err.log` |
+| task stuck `PENDING` | `nsaas nodes` for capacity/`disk_floor`; gang jobs need `rack-lan` on `stable` nodes |
+| `507` on upload | object store below the 50 GB floor — run `nsaas gc` |
+| deploy refused | fetch/rebase onto the deployed commit, or `--force` if you really mean it |
