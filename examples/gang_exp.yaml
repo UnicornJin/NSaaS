@@ -1,0 +1,24 @@
+# Milestone 3 acceptance A: builder_distribute + gang scheduling.
+#
+# 4 single-node tasks and 2 K=2 gangs, all `days` (Rust) tasks. Both eva nodes
+# share env_sig linux/amd64/glibc-2.35, so exactly ONE cargo build should be
+# triggered and the second node must reuse the published artifact.
+#
+#   nsaas submit examples/gang_exp.yaml --repo examples/gang_proj --stream stream-a
+name: m3-gang-rack-lan
+sim_type: days
+repo: examples/gang_proj
+build_profile: release
+seed: 5
+defaults:
+  strategy: builder_distribute
+  binary: gang_sim
+  mem_mb: 1024
+  timeout_sec: 600
+tasks:
+  - { tag: single-a, nodes: 1, threads: 2, args: ["--mode", "normal", "--mb", "8"] }
+  - { tag: single-b, nodes: 1, threads: 2, args: ["--mode", "normal", "--mb", "8"] }
+  - { tag: single-c, nodes: 1, threads: 3, args: ["--mode", "normal", "--mb", "8"] }
+  - { tag: single-d, nodes: 1, threads: 2, args: ["--mode", "normal", "--mb", "8"] }
+  - { tag: gang-a, nodes: 2, threads: 1, args: ["--mode", "normal", "--mb", "64"] }
+  - { tag: gang-b, nodes: 2, threads: 1, args: ["--mode", "normal", "--mb", "64"] }

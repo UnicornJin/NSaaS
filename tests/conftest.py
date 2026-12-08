@@ -92,13 +92,14 @@ def create_experiment(
     fabric: str | None = None,
     sim_type: str = "mock",
     max_retries: int = 2,
+    tree_hash: str = "0" * 64,
 ) -> tuple[str, str]:
     exp_id = f"exp_{name}"
     db.create_experiment(
         exp_id=exp_id,
         name=name,
         sim_type=sim_type,
-        tree_hash="0" * 64,
+        tree_hash=tree_hash,
         stream_key="test:main",
         build_profile="default",
         spec_yaml="name: " + name,
@@ -110,7 +111,7 @@ def create_experiment(
     db.create_group(
         group_id=group_id,
         exp_id=exp_id,
-        run_hash=compute_run_hash(sim_type, "0" * 64, "default", params, 0),
+        run_hash=compute_run_hash(sim_type, tree_hash, "default", params, 0),
         params=params,
         seed=0,
         gang_size=gang_size,
@@ -140,3 +141,14 @@ def commands_of(db: Database, kind: str) -> list[dict]:
     import json
 
     return [json.loads(r["payload_json"]) for r in rows]
+
+
+def create_snapshot(db: Database, tree_hash: str, sim_type: str = "days") -> None:
+    """Register a snapshot row (artifacts.tree_hash has an FK to snapshots)."""
+    db.execute(
+        """INSERT OR IGNORE INTO snapshots (tree_hash, repo_id, sim_type, stream_key,
+               origin_host, origin_path, object_path, created_at)
+           VALUES (?,?,?,?,?,?,?,?)""",
+        (tree_hash, "test-repo", sim_type, "test:main", "pytest", "/tmp/repo",
+         f"snapshots/{tree_hash}.tar.zst", 0.0),
+    )

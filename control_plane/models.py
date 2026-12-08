@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 NodeStatus = Literal["ONLINE", "PAUSED", "OFFLINE"]
 NodeTier = Literal["stable", "ephemeral"]
@@ -58,6 +58,7 @@ class GangResourceSpec(BaseModel):
     mem_mb_per_slot: int = 1024
     required_fabric: str | None = None
     required_os: Literal["linux", "darwin"] = "linux"
+    ports_needed: int = 0  # TCP ports probed per slot on the fabric IP
 
 
 class ClusterManifestEntry(BaseModel):
@@ -140,6 +141,11 @@ class LeaseAck(BaseModel):
     lease_id: str
     accepted: bool = True
     ports: list[int] = Field(default_factory=list)
+
+    @field_validator("ports", mode="before")
+    @classmethod
+    def _none_ports(cls, value: object) -> object:
+        return [] if value is None else value
     fabric_ip: str | None = None
     reason: str | None = None
 
@@ -253,3 +259,13 @@ class ExperimentSubmitResponse(BaseModel):
 
 class NodeStateRequest(BaseModel):
     state: Literal["ONLINE", "PAUSED"]
+
+
+class BuildEvent(BaseModel):
+    """Worker -> Control Plane report for a RUN_BUILD command."""
+
+    build_hash: str
+    state: Literal["BUILD_SUCCEEDED", "BUILD_FAILED"]
+    object_path: str | None = None
+    log_path: str | None = None
+    message: str | None = None

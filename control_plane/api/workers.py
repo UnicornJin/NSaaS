@@ -8,6 +8,7 @@ import logging
 from fastapi import APIRouter, HTTPException, Query, Request, status
 
 from control_plane.models import (
+    BuildEvent,
     Command,
     HeartbeatRequest,
     HeartbeatResponse,
@@ -66,6 +67,14 @@ async def poll_commands(
 def lease_ack(node_id: str, lease_id: str, ack: LeaseAck, request: Request) -> LeaseAck:
     ack = ack.model_copy(update={"lease_id": lease_id})
     return request.app.state.service.lease_ack(node_id, ack)
+
+
+@router.post("/{node_id}/builds/{build_hash}/event")
+def build_event(node_id: str, build_hash: str, event: BuildEvent, request: Request) -> dict[str, object]:
+    """Worker reports the outcome of a RUN_BUILD (single-flight artifact build)."""
+    event = event.model_copy(update={"build_hash": build_hash})
+    request.app.state.service.build_event(node_id, event)
+    return {"ok": True}
 
 
 @router.post("/{node_id}/slots/{slot_id}/event")

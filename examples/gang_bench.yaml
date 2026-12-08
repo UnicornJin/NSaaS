@@ -1,0 +1,14 @@
+# Milestone 3 acceptance B: real K=2 TCP transfer over the 100GbE rack-lan.
+#   nsaas submit examples/gang_bench.yaml --repo examples/gang_proj --stream bench
+name: m3-rack-lan-bench
+sim_type: days
+repo: examples/gang_proj
+build_profile: release
+seed: 11
+defaults:
+  strategy: builder_distribute
+  binary: gang_sim
+  mem_mb: 1024
+  timeout_sec: 900
+tasks:
+  - { tag: bench-256mb, nodes: 2, args: ["--mode", "normal", "--mb", "256"] }

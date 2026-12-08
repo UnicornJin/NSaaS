@@ -22,6 +22,7 @@ type ControlPlane interface {
 	PollCommands(ctx context.Context, nodeID string, waitSec int) ([]Command, error)
 	AckLease(ctx context.Context, nodeID string, ack LeaseAck) (LeaseAck, error)
 	SendSlotEvent(ctx context.Context, nodeID string, ev SlotEvent) error
+	SendBuildEvent(ctx context.Context, nodeID string, ev BuildEvent) error
 	UploadObject(ctx context.Context, objectPath, filePath string) error
 	DownloadObject(ctx context.Context, objectPath, destPath string) error
 }
@@ -137,12 +138,31 @@ type ReserveLeasePayload struct {
 
 // StartSlotPayload is the START_SLOT command body.
 type StartSlotPayload struct {
-	SlotID       string    `json:"slot_id"`
-	LeaseID      string    `json:"lease_id"`
-	GroupID      string    `json:"group_id"`
+	SlotID             string    `json:"slot_id"`
+	LeaseID            string    `json:"lease_id"`
+	GroupID            string    `json:"group_id"`
+	SnapshotPath       string    `json:"snapshot_path"`
+	ArtifactObjectPath string    `json:"artifact_object_path"`
+	BuildHash          string    `json:"build_hash"`
+	RunPlan            RunPlan   `json:"run_plan"`
+	BuildPlan          BuildPlan `json:"build_plan"`
+}
+
+// RunBuildPayload asks this worker to compile once and publish an artifact.
+type RunBuildPayload struct {
+	BuildHash    string    `json:"build_hash"`
 	SnapshotPath string    `json:"snapshot_path"`
-	RunPlan      RunPlan   `json:"run_plan"`
 	BuildPlan    BuildPlan `json:"build_plan"`
+	Cores        int       `json:"cores"`
+	MemMB        int64     `json:"mem_mb"`
+}
+
+type BuildEvent struct {
+	BuildHash  string `json:"build_hash"`
+	State      string `json:"state"`
+	ObjectPath string `json:"object_path,omitempty"`
+	LogPath    string `json:"log_path,omitempty"`
+	Message    string `json:"message,omitempty"`
 }
 
 type SetStatePayload struct {
@@ -238,6 +258,12 @@ func (c *Client) AckLease(ctx context.Context, nodeID string, ack LeaseAck) (Lea
 
 func (c *Client) SendSlotEvent(ctx context.Context, nodeID string, ev SlotEvent) error {
 	path := "/api/v1/workers/" + url.PathEscape(nodeID) + "/slots/" + url.PathEscape(ev.SlotID) + "/event"
+	return c.doJSON(ctx, http.MethodPost, path, ev, nil)
+}
+
+// SendBuildEvent reports the outcome of a RUN_BUILD command.
+func (c *Client) SendBuildEvent(ctx context.Context, nodeID string, ev BuildEvent) error {
+	path := "/api/v1/workers/" + url.PathEscape(nodeID) + "/builds/" + url.PathEscape(ev.BuildHash) + "/event"
 	return c.doJSON(ctx, http.MethodPost, path, ev, nil)
 }
 

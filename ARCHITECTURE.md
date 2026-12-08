@@ -86,6 +86,27 @@ Two build strategies are supported per adapter:
    - Worker packages binary output into `artifact_<build_hash>.tar.zst` and uploads to Object Store.
    - Other homogeneous workers download the prebuilt artifact directly.
 
+   **Single-flight build coordination** (Control Plane):
+   - `env_sig = <os>/<arch>/<libc_sig>` of the chosen worker set;
+     `build_hash = sha256(tree_hash + sim_type + build_profile + env_sig)`.
+   - `artifacts` row lookup:
+     - `READY` → the group proceeds straight to leasing and `START_SLOT` carries `artifact_object_path`;
+     - `BUILDING` → the group stays `PENDING`; **no second build is triggered**;
+     - missing → `INSERT OR IGNORE` a `BUILDING` row (this insert *is* the single-flight claim), reserve
+       `BUILD_CORES`/`BUILD_MEM_MB` on the builder and enqueue `RUN_BUILD`. Exactly one caller wins the insert;
+     - `FAILED` → every `PENDING` group stamped with that `build_hash` is failed with the build log attached.
+   - Worker reports `POST /api/v1/workers/{node}/builds/{build_hash}/event` with `BUILD_SUCCEEDED`
+     (`object_path`, `log_path`) or `BUILD_FAILED` (`message`, `log_path`). Success flips the row to `READY` and
+     releases the builder reservation in one transaction; failure fails all dependent groups in the same tick.
+   - If the builder misses heartbeats while `BUILDING`, the artifact row is deleted so the next tick retries on another
+     isomorphic `stable` node.
+   - `RUN_BUILD` reuses the M2 workspace (flock + incremental sync + `preserve_paths`), packages
+     `artifact_globs` into `artifacts/<build_hash>.tar.zst`, and leaves the compile log at
+     `builds/<repo>/<stream>/<profile>/<node>/<tree>.log`.
+   - A slot that carries `artifact_object_path` never compiles: the worker caches the artifact under
+     `<work_dir>/artifacts/<build_hash>/` (flock-protected extraction) and substitutes `{ARTIFACT_DIR}` in
+     `argv`, `cwd` and `env`.
+
 ### 2.3 Execution Layer (`Experiment` → `TaskGroup` → `TaskSlot`)
 - **`Experiment`**: Top-level user submission expanding a parameter matrix (`exp.yaml`) into $N$ runs.
 - **`TaskGroup`**: Atomic unit of simulation scheduling. Represents one logical simulation run with deterministic cache key `run_hash = sha256(sim_type + tree_hash + build_profile + canonical_params_json + seed)`.
@@ -151,6 +172,8 @@ CREATE TABLE artifacts (
     builder_node_id TEXT,
     object_path     TEXT,                 -- populated for builder_distribute
     build_log_path  TEXT,
+    reserved_cpu    INTEGER NOT NULL DEFAULT 0,   -- build reservation on the builder
+    reserved_mem_mb INTEGER NOT NULL DEFAULT 0,
     created_at      REAL NOT NULL,
     updated_at      REAL NOT NULL
 );
@@ -182,6 +205,7 @@ CREATE TABLE task_groups (
     required_os     TEXT DEFAULT 'linux',
     status          TEXT NOT NULL,        -- "PENDING"|"LEASING"|"RUNNING"|"SUCCEEDED"|"FAILED"|"CACHED"|"CANCELLED"
     cached_from_id  TEXT,
+    build_hash      TEXT,                 -- builder_distribute artifact this group waits on
     metrics_json    TEXT,                 -- extracted structured summary metrics
     retry_count     INTEGER NOT NULL DEFAULT 0,
     max_retries     INTEGER NOT NULL DEFAULT 2,
@@ -269,7 +293,14 @@ class SimulatorAdapter(Protocol):
 - **`cmake`** (Milestone 2): Generic multi-translation-unit CMake C++ project (`cmake -S . -B build -G Ninja` + `cmake --build build -j N`, `preserve_paths=["build"]`). Used by the M2 acceptance fixture and available for hand-written simulators.
 - **`ns3`** (Milestone 2): `on_worker_incremental`, preserves `build/` and `cmake-cache/`. Build runs `./ns3 configure` **only when `build/` is absent**, then `./ns3 build -j N` (falls back to `python3 ./ns3` when the wrapper is not executable). `materialize_slot` runs the compiled binary from `{WORKSPACE}/<binary>` (default `build/<target>`) with `cwd={SLOT_DIR}`, turning `attributes` into `--Key=value` flags. A `build_profile: cmake` escape hatch drives the same tree through plain CMake when the ns-3 wrapper is missing.
 - **`htsim`** (Milestone 2): `on_worker_incremental` over Makefiles (`make -jN <subdir>`), selects the sub-binary (`htsim_roce`, `htsim_ndp`, ...) located at `{WORKSPACE}/<subdir>/<build_dir>/<binary>`, renders `.topo` / `.cm` configuration into `files_to_write`, and passes `-topo/-cm/-seed` flags in `{SLOT_DIR}`.
-- **`days`** (Milestone 3): `builder_distribute` (Rust `cargo build --release`, with optional fallback to `on_worker_incremental`). Supports both single-node multi-threaded (`gang_size=1, cores_per_slot=N`) and cross-node distributed (`gang_size=K`, injecting `ClusterManifest` rank & peer `ip:port` table into TOML config via `files_to_write`).
+- **`days`** (Milestone 3): `builder_distribute` by default (Rust `cargo build --release`, `preserve_paths=["target"]`,
+  artifact `target/release/*`), switchable per experiment with `strategy: on_worker_incremental`.
+  - Single-node multi-threaded: `gang_size=1`, `cores_per_slot=params.threads` (the whole thread budget is reserved).
+  - Cross-node: `gang_size=params.nodes` on `rack-lan` with `ports_needed=1`. `materialize_slot` renders the
+    `ClusterManifest` three ways: env `NSAAS_RANK` / `NSAAS_WORLD_SIZE` / `NSAAS_LISTEN_ADDR` /
+    `NSAAS_CONNECT_ADDR` / `NSAAS_PEERS_JSON`, files `{SLOT_DIR}/cluster_manifest.json` + `nsaas_peers.json`, and an
+    optional `config_toml` template (`{RANK}`, `{WORLD_SIZE}`, `{LISTEN_ADDR}`, `{PEERS_JSON}`, `{MANIFEST_PATH}`).
+  - Only nodes with a Rust toolchain advertise `days` (node-a / node-b here; `node-c` does not).
 
 ---
 
@@ -293,6 +324,25 @@ Scheduling is **Control-Plane driven** (centralized matching + worker command po
 
 **Gang size generality.** The protocol above is written for arbitrary $K \ge 2$: selection produces a $K$-element node list, the commit is all-or-nothing across exactly those $K$ workers, and `ClusterManifest` carries $K$ rank entries. The *current physical cluster* can only satisfy **$K = 2$** (only `node-a` + `node-b` share `rack-lan`); the scheduler and manifest code MUST NOT hardcode 2. Milestone 1 exercises the $K = 1$ path end-to-end and ships the $K \ge 2$ selection/commit logic behind the same interface.
 
+### 5.2.1 Gang Scheduling Details (`K >= 2`)
+- **Two-phase scheduling.** Every tick schedules `gang_size > 1` groups first, then `gang_size == 1`, so a stream of
+  single-node work can never starve a gang.
+- **Hard filters** (all mandatory): `status == ONLINE`, `os == required_os`, `sim_type in simulators`,
+  `disk_free_gb >= disk_floor_gb`, `tier == "stable"`, `required_fabric in fabrics`, K **distinct** `node_id`s, and —
+  for `builder_distribute` — all K nodes share one `env_sig` so one artifact is valid for every rank.
+- **Anti-starvation fabric hold.** If a gang cannot gather K nodes *because single-node work is occupying them* while
+  the fabric is physically large enough (`ignore_capacity` pass), that fabric is held for the remainder of the tick and
+  new single-node slots are steered to nodes outside it (e.g. `node-c`). The gang starts as soon as the
+  rack nodes drain.
+- **Zero-race port probes.** The worker resolves `required_fabric` to its own fabric IP, probes `ports_needed` ports
+  and registers them in an in-memory `reservedPorts` map (owner = lease id). Each probe listener is closed
+  immediately — keeping it open would let a peer complete a handshake against the probe socket and receive a RST when
+  it closes. Ports stay reserved until the slot finishes.
+- **All-or-nothing commit.** K `LEASE_ACK`s inside the TTL → build the `ClusterManifest` ordered by rank
+  `0..K-1` (`{rank, node_id, ip, ports}`), call `adapter.materialize_slot` per rank, set `RUNNING`, broadcast
+  `START_SLOT`. Any rejection/timeout → `RELEASE_LEASE` to every reserved worker, reservations rolled back, group
+  back to `PENDING` with `retry_count += 1`.
+
 ### 5.3 Linked Fate & Fault Recovery
 - If any `TaskSlot` in a `TaskGroup` exits non-zero, or its hosting worker goes `OFFLINE`:
   - Control Plane immediately sends `ABORT_SLOT` to all remaining slots in that `TaskGroup` (workers `SIGKILL` `-pgid`).
@@ -307,7 +357,8 @@ Scheduling is **Control-Plane driven** (centralized matching + worker command po
 - `POST /api/v1/workers/register` — Register node metadata, roles, tier, fabrics, and hardware.
 - `POST /api/v1/workers/heartbeat` — Report live resources and receive pending commands (`RESERVE_LEASE`, `RELEASE_LEASE`, `START_SLOT`, `ABORT_SLOT`, `RUN_BUILD`) — or long-poll / WebSocket `/api/v1/workers/{node_id}/stream`.
 - `POST /api/v1/workers/{node_id}/leases/{lease_id}/ack` — Confirm reservation & allocated ports.
-- `POST /api/v1/workers/{node_id}/slots/{slot_id}/event` — State updates (`BUILDING`, `RUNNING`, `SUCCEEDED`, `FAILED`) + log chunks.
+- `POST /api/v1/workers/{node_id}/slots/{slot_id}/event` — State updates (`BUILDING`, `RUNNING`, `SUCCEEDED`, `FAILED`, `ABORTED`) plus live resources on `RUNNING`.
+- `POST /api/v1/workers/{node_id}/builds/{build_hash}/event` — `BUILD_SUCCEEDED` (`object_path`, `log_path`) / `BUILD_FAILED` (`message`, `log_path`) for `builder_distribute`.
 - `GET  /api/v1/objects/{path}` / `PUT /api/v1/objects/{path}` — Streamed `.tar.zst` upload/download (snapshots, artifacts, slot results).
 
 ### Client & Cluster Management Endpoints

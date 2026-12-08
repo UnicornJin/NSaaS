@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -17,12 +16,19 @@ import (
 
 // leaseReservation is a locally accepted lease (budget + probed ports).
 type leaseReservation struct {
-	LeaseID   string
-	SlotID    string
+	LeaseID  string
+	SlotID   string
+	Cores    int
+	MemMB    int64
+	FabricIP string
+	Ports    []int
+}
+
+// buildJob is a RUN_BUILD in flight on this node (counts against capacity).
+type buildJob struct {
+	BuildHash string
 	Cores     int
 	MemMB     int64
-	FabricIP  string
-	Listeners []net.Listener
 }
 
 // Agent is the simulator-agnostic worker runtime.
@@ -34,21 +40,25 @@ type Agent struct {
 	arch   string
 	libc   string
 
-	mu      sync.Mutex
-	paused  bool
-	leases  map[string]*leaseReservation
-	running map[string]*runningSlot
+	mu            sync.Mutex
+	paused        bool
+	leases        map[string]*leaseReservation
+	running       map[string]*runningSlot
+	builds        map[string]*buildJob
+	reservedPorts map[int]string // port -> lease/build id owning it
 }
 
 func NewAgent(cfg Config) *Agent {
 	return &Agent{
-		cfg:     cfg,
-		client:  NewClient(cfg.ControlURL, cfg.Token),
-		osName:  runtime.GOOS,
-		arch:    runtime.GOARCH,
-		libc:    detectLibcSig(),
-		leases:  map[string]*leaseReservation{},
-		running: map[string]*runningSlot{},
+		cfg:           cfg,
+		client:        NewClient(cfg.ControlURL, cfg.Token),
+		osName:        runtime.GOOS,
+		arch:          runtime.GOARCH,
+		libc:          detectLibcSig(),
+		leases:        map[string]*leaseReservation{},
+		running:       map[string]*runningSlot{},
+		builds:        map[string]*buildJob{},
+		reservedPorts: map[int]string{},
 	}
 }
 
@@ -240,7 +250,12 @@ func (a *Agent) dispatch(ctx context.Context, cmd Command) {
 		}
 		a.setPaused(payload.State == "PAUSED")
 	case "RUN_BUILD":
-		log.Printf("RUN_BUILD is reserved for Milestone 2; ignoring")
+		var payload RunBuildPayload
+		if err := json.Unmarshal(cmd.Payload, &payload); err != nil {
+			log.Printf("bad RUN_BUILD payload: %v", err)
+			return
+		}
+		go a.handleRunBuild(ctx, payload)
 	default:
 		log.Printf("unknown command kind %q", cmd.Kind)
 	}
@@ -284,28 +299,37 @@ func (a *Agent) handleReserve(ctx context.Context, payload ReserveLeasePayload) 
 		return
 	}
 
-	ports, listeners, err := bindPorts(payload.FabricIP, payload.PortsNeeded)
+	// Resolve the fabric name to this node's IP and probe ports under the
+	// reservation lock so two concurrent leases cannot claim the same port.
+	fabricIP := payload.FabricIP
+	if payload.Fabric != "" {
+		if ip, ok := a.cfg.Fabrics[payload.Fabric]; ok && ip != "" {
+			fabricIP = ip
+		}
+	}
+	ports, err := a.allocatePorts(fabricIP, payload.PortsNeeded, payload.LeaseID)
 	if err != nil {
 		refuse("cannot bind ports: " + err.Error())
 		return
 	}
 
 	a.mu.Lock()
-	if existing, ok := a.leases[payload.LeaseID]; ok {
-		a.closeListeners(existing.Listeners)
-	}
 	a.leases[payload.LeaseID] = &leaseReservation{
-		LeaseID:   payload.LeaseID,
-		SlotID:    payload.SlotID,
-		Cores:     payload.Cores,
-		MemMB:     payload.MemMB,
-		FabricIP:  payload.FabricIP,
-		Listeners: listeners,
+		LeaseID:  payload.LeaseID,
+		SlotID:   payload.SlotID,
+		Cores:    payload.Cores,
+		MemMB:    payload.MemMB,
+		FabricIP: fabricIP,
+		Ports:    ports,
 	}
 	a.mu.Unlock()
 
 	ack.Accepted = true
+	if ports == nil {
+		ports = []int{}
+	}
 	ack.Ports = ports
+	ack.FabricIP = fabricIP
 	if a.sendAck(ctx, ack) && len(ports) > 0 {
 		log.Printf("lease %s accepted with ports %s", payload.LeaseID, portString(ports))
 	}
@@ -331,13 +355,13 @@ func (a *Agent) handleRelease(payload ReleaseLeasePayload) {
 
 func (a *Agent) releaseLease(leaseID string) {
 	a.mu.Lock()
-	lease, ok := a.leases[leaseID]
+	_, ok := a.leases[leaseID]
 	if ok {
 		delete(a.leases, leaseID)
 	}
 	a.mu.Unlock()
 	if ok {
-		a.closeListeners(lease.Listeners)
+		a.freePorts(leaseID)
 	}
 }
 
@@ -352,8 +376,8 @@ func (a *Agent) takeLease(leaseID string) leaseReservation {
 	if !ok {
 		return leaseReservation{}
 	}
-	// The child has to bind the ports itself.
-	a.closeListeners(lease.Listeners)
+	// Ports stay reserved (in memory) until the slot finishes so no other lease
+	// reuses them while the child is binding.
 	return *lease
 }
 
@@ -369,6 +393,10 @@ func (a *Agent) usage() (int, int64) {
 	for _, slot := range a.running {
 		cpu += slot.Cores
 		mem += slot.MemMB
+	}
+	for _, build := range a.builds {
+		cpu += build.Cores
+		mem += build.MemMB
 	}
 	return cpu, mem
 }

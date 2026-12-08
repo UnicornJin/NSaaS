@@ -1,0 +1,19 @@
+# Milestone 3 acceptance C.2: node-level failure (worker goes OFFLINE).
+#
+# Both ranks sleep 120s. Stopping node-b's worker must trigger the 20s heartbeat
+# timeout: rank 0 on node-a is aborted, the group is requeued (retry_count = 1),
+# and after restarting node-b the gang is scheduled again.
+#
+#   nsaas submit examples/gang_offline.yaml --repo examples/gang_proj --stream stream-a
+name: m3-gang-node-failure
+sim_type: days
+repo: examples/gang_proj
+build_profile: release
+seed: 7
+defaults:
+  strategy: builder_distribute
+  binary: gang_sim
+  mem_mb: 1024
+  timeout_sec: 900
+tasks:
+  - { tag: gang-sleep, nodes: 2, args: ["--mode", "sleep", "--sleep", "60"] }

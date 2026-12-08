@@ -250,14 +250,7 @@ func (a *Agent) runCompile(ctx context.Context, slotID, ws string, plan BuildPla
 func (a *Agent) uploadBuildLog(ws string, plan BuildPlan, logPath string) {
 	// One object per (repo, stream, profile, node, tree): every worker uploads
 	// its own compile log instead of overwriting a shared path.
-	objectPath := fmt.Sprintf(
-		"builds/%s/%s/%s/%s/%s.log",
-		sanitizeSegment(plan.RepoID),
-		sanitizeSegment(plan.StreamKey),
-		sanitizeSegment(plan.BuildProfile),
-		sanitizeSegment(a.cfg.NodeID),
-		shortHash(plan.TreeHash),
-	)
+	objectPath := buildLogObjectPath(a.cfg.NodeID, plan)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	if err := a.client.UploadObject(ctx, objectPath, logPath); err != nil {

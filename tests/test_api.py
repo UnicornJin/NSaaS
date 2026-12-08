@@ -234,3 +234,11 @@ def test_cached_groups_reach_download(client: TestClient) -> None:
         summary = json.loads(bundle.read("summary.json"))
     assert {g["status"] for g in summary["groups"]} == {"CACHED"}
     assert all(g["cached_from_id"] for g in summary["groups"])
+
+
+def test_lease_ack_tolerates_null_ports() -> None:
+    """The Go worker marshals a nil slice as null when no ports are needed."""
+    from control_plane.models import LeaseAck
+
+    ack = LeaseAck.model_validate({"lease_id": "lease_x", "accepted": True, "ports": None})
+    assert ack.ports == []

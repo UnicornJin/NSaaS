@@ -155,3 +155,93 @@ def test_parse_metrics_from_stdout(tmp_path: Path) -> None:
 def test_parse_metrics_marks_failure(tmp_path: Path) -> None:
     (tmp_path / "metrics.json").write_text(json.dumps({"sum": 1}))
     assert parse_outputs(tmp_path, 3)["ok"] is False
+
+
+# ---------------------------------------------------------------------------
+# days (Rust / Cargo, builder_distribute)
+# ---------------------------------------------------------------------------
+def test_days_single_node_requests_thread_budget() -> None:
+    from adapters.days import DaysAdapter
+
+    resources = DaysAdapter().plan_resources({"nodes": 1, "threads": 6, "mem_mb": 4096})
+    assert resources.gang_size == 1
+    assert resources.cores_per_slot == 6
+    assert resources.required_fabric is None
+    assert resources.ports_needed == 0
+
+
+def test_days_distributed_requests_fabric_and_one_port() -> None:
+    from adapters.days import DaysAdapter
+
+    resources = DaysAdapter().plan_resources({"nodes": 3, "threads": 4})
+    assert resources.gang_size == 3
+    assert resources.required_fabric == "rack-lan"
+    assert resources.ports_needed == 1
+
+
+def test_days_build_plan_is_distributed_cargo() -> None:
+    from adapters.days import DaysAdapter
+
+    plan = DaysAdapter().make_build_plan(SNAPSHOT, "release", jobs=8)
+    assert plan.strategy == "builder_distribute"
+    assert plan.compile_cmd[0] == "/bin/sh"
+    assert "cargo build --release" in plan.compile_cmd[-1]
+    assert plan.preserve_paths == ["target"]
+    assert plan.artifact_globs == ["target/release/*"]
+
+
+def test_days_single_node_run_uses_artifact_dir() -> None:
+    from adapters.days import DaysAdapter
+
+    plan = DaysAdapter().materialize_slot(
+        {"binary": "days", "args": ["--config", "x.toml"]}, seed=1, slot_ctx=_ctx()
+    )
+    assert plan.argv[0] == "{ARTIFACT_DIR}/target/release/days"
+    assert plan.files_to_write == {}
+    assert plan.cwd == "{SLOT_DIR}"
+
+
+def test_days_incremental_fallback_uses_workspace() -> None:
+    from adapters.days import DaysAdapter
+
+    plan = DaysAdapter().materialize_slot(
+        {"binary": "days", "strategy": "on_worker_incremental"}, seed=1, slot_ctx=_ctx()
+    )
+    assert plan.argv[0] == "{WORKSPACE}/target/release/days"
+
+
+def test_days_gang_renders_manifest_env_and_toml() -> None:
+    from adapters.days import DaysAdapter
+    from control_plane.models import ClusterManifestEntry, SlotContext
+
+    ctx = SlotContext(
+        slot_id="slot_1",
+        rank=1,
+        gang_size=2,
+        node_id="node-b",
+        fabric_ip="198.51.100.2",
+        ports=[19001],
+        seed=9,
+        cluster_manifest=[
+            ClusterManifestEntry(rank=0, node_id="node-a", ip="198.51.100.1", ports=[19001]),
+            ClusterManifestEntry(rank=1, node_id="node-b", ip="198.51.100.2", ports=[19001]),
+        ],
+    )
+    plan = DaysAdapter().materialize_slot(
+        {
+            "binary": "days",
+            "nodes": 2,
+            "config_toml": 'rank = {RANK}\nworld = {WORLD_SIZE}\nlisten = "{LISTEN_ADDR}"\npeers = \'\'\'{PEERS_JSON}\'\'\'\n',
+        },
+        seed=9,
+        slot_ctx=ctx,
+    )
+    assert plan.env["NSAAS_RANK"] == "1"
+    assert plan.env["NSAAS_WORLD_SIZE"] == "2"
+    assert plan.env["NSAAS_LISTEN_ADDR"] == "198.51.100.2:19001"
+    manifest = json.loads(plan.files_to_write["cluster_manifest.json"])
+    assert [p["rank"] for p in manifest["peers"]] == [0, 1]
+    assert manifest["peers"][0]["ip"] == "198.51.100.1"
+    assert json.loads(plan.env["NSAAS_PEERS_JSON"])[1]["node_id"] == "node-b"
+    toml = plan.files_to_write["days.toml"]
+    assert "rank = 1" in toml and "world = 2" in toml and '"198.51.100.2:19001"' in toml

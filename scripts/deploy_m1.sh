@@ -124,7 +124,8 @@ done
 # ---------------------------------------------------------------------------
 install_worker() {
     local node="$1" roles="$2" tier="$3" fabrics="$4" reserve_cpu="$5" \
-          reserve_mem="$6" nice="$7" floor="$8" control_url="$9" max_streams="${10:-3}"
+          reserve_mem="$6" nice="$7" floor="$8" control_url="$9" max_streams="${10:-3}" \
+          simulators="${11:-mock, cmake, ns3, htsim}"
     local cfg
     cfg="$(mktemp)"
     cat > "$cfg" <<YAML
@@ -135,7 +136,7 @@ tier: $tier
 roles: [$roles]
 fabrics:
 $fabrics
-simulators: [mock, cmake, ns3, htsim]
+simulators: [$simulators]
 work_dir: ~/.local/nsaas/work
 reserve_cpu: $reserve_cpu
 reserve_mem_mb: $reserve_mem
@@ -184,18 +185,18 @@ REMOTE
 install_worker "node-a" "control, worker" "stable" \
 "  rack-lan: 198.51.100.1
   tailscale: 192.0.2.10" \
-    4 8192 0 50 "http://127.0.0.1:$CONTROL_PORT" 3
+    4 8192 0 50 "http://127.0.0.1:$CONTROL_PORT" 3 "mock, cmake, ns3, htsim, days"
 
 # node-b: worker, 100 GbE rack-lan on 198.51.100.2, talks to the control plane over rack-lan
 install_worker "node-b" "worker" "stable" \
 "  rack-lan: 198.51.100.2
   tailscale: 192.0.2.11" \
-    0 1024 0 50 "http://198.51.100.1:$CONTROL_PORT" 3
+    0 1024 0 50 "http://198.51.100.1:$CONTROL_PORT" 3 "mock, cmake, ns3, htsim, days"
 
 # node-c: tailscale only (isolated L2), desktop headroom reserved
 install_worker "node-c" "worker" "stable" \
 "  tailscale: 192.0.2.12" \
-    4 8192 10 15 "http://$CONTROL_TS_IP:$CONTROL_PORT" 1
+    4 8192 10 15 "http://$CONTROL_TS_IP:$CONTROL_PORT" 1 "mock, cmake, ns3, htsim"
 
 # ---------------------------------------------------------------------------
 # 5. local CLI configuration + smoke check

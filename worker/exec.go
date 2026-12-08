@@ -17,10 +17,11 @@ import (
 
 // runningSlot tracks one live slot process while it executes.
 type runningSlot struct {
-	SlotID string
-	Cores  int
-	MemMB  int64
-	PID    int
+	SlotID  string
+	LeaseID string
+	Cores   int
+	MemMB   int64
+	PID     int
 
 	abort chan string
 	done  chan struct{}
@@ -33,8 +34,21 @@ func (a *Agent) handleStart(ctx context.Context, payload StartSlotPayload) {
 
 	// Build phase first: the slot cannot start until the workspace holds a
 	// compiled binary for this tree hash.
+	// Prebuilt artifact (builder_distribute): fetch once, reuse for every slot.
+	artifactDir := ""
+	if payload.ArtifactObjectPath != "" {
+		dir, err := a.ensureArtifact(ctx, payload.BuildHash, payload.ArtifactObjectPath)
+		if err != nil {
+			a.failSlot(payload.SlotID, "artifact unavailable: "+err.Error())
+			return
+		}
+		artifactDir = dir
+	}
+
+	// A prebuilt artifact means builder_distribute already compiled this tree;
+	// compiling again on every worker would defeat the whole strategy.
 	workspace := ""
-	if len(payload.BuildPlan.CompileCmd) > 0 {
+	if artifactDir == "" && len(payload.BuildPlan.CompileCmd) > 0 {
 		a.sendEvent(SlotEvent{SlotID: payload.SlotID, State: "BUILDING"})
 		ws, err := a.prepareWorkspace(ctx, payload.SlotID, payload.BuildPlan, payload.SnapshotPath)
 		if err != nil {
@@ -72,9 +86,9 @@ func (a *Agent) handleStart(ctx context.Context, payload StartSlotPayload) {
 	}
 	argv := make([]string, len(plan.Argv))
 	for i, arg := range plan.Argv {
-		argv[i] = substitute(arg, slotDir, workspace)
+		argv[i] = substitute(arg, slotDir, workspace, artifactDir)
 	}
-	cwd := substitute(plan.Cwd, slotDir, workspace)
+	cwd := substitute(plan.Cwd, slotDir, workspace, artifactDir)
 	if cwd == "" {
 		cwd = slotDir
 	}
@@ -99,7 +113,7 @@ func (a *Agent) handleStart(ctx context.Context, payload StartSlotPayload) {
 
 	env := os.Environ()
 	for k, v := range plan.Env {
-		env = append(env, k+"="+substitute(v, slotDir, workspace))
+		env = append(env, k+"="+substitute(v, slotDir, workspace, artifactDir))
 	}
 	env = append(env,
 		"NSAAS_SLOT_DIR="+slotDir,
@@ -107,6 +121,7 @@ func (a *Agent) handleStart(ctx context.Context, payload StartSlotPayload) {
 		"NSAAS_GROUP_ID="+payload.GroupID,
 		"NSAAS_LEASE_ID="+payload.LeaseID,
 		"NSAAS_WORKSPACE="+workspace,
+		"NSAAS_ARTIFACT_DIR="+artifactDir,
 	)
 
 	cmd := exec.Command(argv[0], argv[1:]...) //nolint:gosec // argv comes from the adapter's RunPlan
@@ -120,11 +135,12 @@ func (a *Agent) handleStart(ctx context.Context, payload StartSlotPayload) {
 
 	lease := a.takeLease(payload.LeaseID)
 	slot := &runningSlot{
-		SlotID: payload.SlotID,
-		Cores:  lease.Cores,
-		MemMB:  lease.MemMB,
-		abort:  make(chan string, 1),
-		done:   make(chan struct{}),
+		SlotID:  payload.SlotID,
+		LeaseID: payload.LeaseID,
+		Cores:   lease.Cores,
+		MemMB:   lease.MemMB,
+		abort:   make(chan string, 1),
+		done:    make(chan struct{}),
 	}
 	a.mu.Lock()
 	a.running[payload.SlotID] = slot
@@ -135,6 +151,7 @@ func (a *Agent) handleStart(ctx context.Context, payload StartSlotPayload) {
 			delete(a.running, payload.SlotID)
 		}
 		a.mu.Unlock()
+		a.freePorts(payload.LeaseID)
 		close(slot.done)
 	}()
 
@@ -301,41 +318,70 @@ func killProcessGroup(pid int) {
 	_ = unix.Kill(pid, unix.SIGKILL)
 }
 
-func substitute(s, slotDir, workspace string) string {
+func substitute(s, slotDir, workspace, artifactDir string) string {
 	s = strings.ReplaceAll(s, "{SLOT_DIR}", slotDir)
 	if workspace != "" {
 		s = strings.ReplaceAll(s, "{WORKSPACE}", workspace)
 	} else {
 		s = strings.ReplaceAll(s, "{WORKSPACE}", slotDir)
 	}
+	if artifactDir != "" {
+		s = strings.ReplaceAll(s, "{ARTIFACT_DIR}", artifactDir)
+	}
 	return s
 }
 
-// bindPorts reserves n ephemeral TCP ports on the given fabric address.
-func bindPorts(fabricIP string, n int) ([]int, []net.Listener, error) {
+// allocatePorts probes n free TCP ports on the fabric address and registers
+// them so concurrent leases on this host can never hand out the same port.
+//
+// Each probe listener is closed immediately: keeping it open would let a peer
+// complete the TCP handshake against the probe socket, which then answers that
+// queued connection with a RST as soon as the listener closes.
+func (a *Agent) allocatePorts(fabricIP string, n int, owner string) ([]int, error) {
+	if n <= 0 {
+		return []int{}, nil
+	}
 	host := fabricIP
 	if host == "" {
 		host = "127.0.0.1"
 	}
 	ports := make([]int, 0, n)
-	listeners := make([]net.Listener, 0, n)
-	for i := 0; i < n; i++ {
+	for len(ports) < n {
 		ln, err := net.Listen("tcp", net.JoinHostPort(host, "0"))
 		if err != nil {
-			for _, existing := range listeners {
-				_ = existing.Close()
-			}
-			return nil, nil, err
+			return nil, err
 		}
 		addr, ok := ln.Addr().(*net.TCPAddr)
 		if !ok {
 			_ = ln.Close()
 			continue
 		}
+		_ = ln.Close()
+		a.mu.Lock()
+		_, taken := a.reservedPorts[addr.Port]
+		if !taken {
+			a.reservedPorts[addr.Port] = owner
+		}
+		a.mu.Unlock()
+		if taken {
+			continue
+		}
 		ports = append(ports, addr.Port)
-		listeners = append(listeners, ln)
 	}
-	return ports, listeners, nil
+	return ports, nil
+}
+
+func (a *Agent) freePorts(owner string) {
+	if owner == "" {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for port, holder := range a.reservedPorts {
+		if holder == owner {
+			delete(a.reservedPorts, port)
+		}
+	}
 }
 
 func (a *Agent) closeListeners(listeners []net.Listener) {

@@ -79,6 +79,8 @@ CREATE TABLE IF NOT EXISTS artifacts (
     builder_node_id TEXT,
     object_path     TEXT,
     build_log_path  TEXT,
+    reserved_cpu    INTEGER NOT NULL DEFAULT 0,
+    reserved_mem_mb INTEGER NOT NULL DEFAULT 0,
     created_at      REAL NOT NULL,
     updated_at      REAL NOT NULL
 );
@@ -110,6 +112,7 @@ CREATE TABLE IF NOT EXISTS task_groups (
     required_os     TEXT DEFAULT 'linux',
     status          TEXT NOT NULL,
     cached_from_id  TEXT,
+    build_hash      TEXT,
     metrics_json    TEXT,
     retry_count     INTEGER NOT NULL DEFAULT 0,
     max_retries     INTEGER NOT NULL DEFAULT 2,
@@ -190,11 +193,27 @@ class Database:
     def initialize(self) -> None:
         with self._lock:
             self._conn.executescript(SCHEMA)
+            self._migrate()
             self._conn.execute(
                 "INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('schema_version', ?)",
                 (str(SCHEMA_VERSION),),
             )
             self._conn.commit()
+
+    def _migrate(self) -> None:
+        """Additive migrations for databases created by earlier milestones."""
+        additions = {
+            "task_groups": [("build_hash", "TEXT")],
+            "artifacts": [
+                ("reserved_cpu", "INTEGER NOT NULL DEFAULT 0"),
+                ("reserved_mem_mb", "INTEGER NOT NULL DEFAULT 0"),
+            ],
+        }
+        for table, columns in additions.items():
+            existing = {r["name"] for r in self._conn.execute(f"PRAGMA table_info({table})")}
+            for name, ddl in columns:
+                if name not in existing:
+                    self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}")
 
     def execute(self, sql: str, params: Iterable[Any] = ()) -> None:
         with self._lock:
@@ -412,13 +431,14 @@ class Database:
         max_retries: int = 2,
         status: str = "PENDING",
         cached_from_id: str | None = None,
+        build_hash: str | None = None,
     ) -> None:
         finished_at = now if status in {"CACHED", "SUCCEEDED", "FAILED"} else None
         self.execute(
             """INSERT INTO task_groups (group_id, exp_id, run_hash, params_json, seed,
                 gang_size, cores_per_slot, mem_mb_per_slot, required_fabric, required_os,
-                status, cached_from_id, retry_count, max_retries, created_at, finished_at)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                status, cached_from_id, build_hash, retry_count, max_retries, created_at, finished_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 group_id,
                 exp_id,
@@ -432,6 +452,7 @@ class Database:
                 required_os,
                 status,
                 cached_from_id,
+                build_hash,
                 0,
                 max_retries,
                 now,
@@ -526,6 +547,85 @@ class Database:
             self.execute(
                 "UPDATE experiments SET status=?, finished_at=? WHERE exp_id=?", (status, now, exp_id)
             )
+
+    # =====================================================================
+    # artifacts (builder_distribute)
+    # =====================================================================
+    def get_artifact(self, build_hash: str) -> sqlite3.Row | None:
+        return self.query_one("SELECT * FROM artifacts WHERE build_hash=?", (build_hash,))
+
+    def insert_artifact_if_absent(
+        self,
+        *,
+        build_hash: str,
+        tree_hash: str,
+        sim_type: str,
+        build_profile: str,
+        env_sig: str,
+        strategy: str,
+        builder_node_id: str | None,
+        reserved_cpu: int,
+        reserved_mem_mb: int,
+        now: float,
+    ) -> bool:
+        """Single-flight claim: True only for the caller that created the row."""
+        with self._lock:
+            cursor = self._conn.execute(
+                """INSERT OR IGNORE INTO artifacts
+                   (build_hash, tree_hash, sim_type, build_profile, env_sig, strategy,
+                    status, builder_node_id, object_path, build_log_path,
+                    reserved_cpu, reserved_mem_mb, created_at, updated_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    build_hash,
+                    tree_hash,
+                    sim_type,
+                    build_profile,
+                    env_sig,
+                    strategy,
+                    "BUILDING",
+                    builder_node_id,
+                    None,
+                    None,
+                    reserved_cpu,
+                    reserved_mem_mb,
+                    now,
+                    now,
+                ),
+            )
+            self._conn.commit()
+            return cursor.rowcount == 1
+
+    def mark_artifact_ready(
+        self, build_hash: str, object_path: str, log_path: str | None, now: float
+    ) -> None:
+        self.execute(
+            """UPDATE artifacts SET status='READY', object_path=?, build_log_path=?,
+                                   updated_at=? WHERE build_hash=?""",
+            (object_path, log_path, now, build_hash),
+        )
+
+    def mark_artifact_failed(
+        self, build_hash: str, log_path: str | None, now: float
+    ) -> None:
+        self.execute(
+            """UPDATE artifacts SET status='FAILED', build_log_path=?, updated_at=?
+               WHERE build_hash=?""",
+            (log_path, now, build_hash),
+        )
+
+    def delete_artifact(self, build_hash: str) -> None:
+        self.execute("DELETE FROM artifacts WHERE build_hash=?", (build_hash,))
+
+    def artifacts_by_builder(self, node_id: str, status: str = "BUILDING") -> list[sqlite3.Row]:
+        return self.query(
+            "SELECT * FROM artifacts WHERE builder_node_id=? AND status=?", (node_id, status)
+        )
+
+    def pending_groups_for_build(self, build_hash: str) -> list[sqlite3.Row]:
+        return self.query(
+            "SELECT * FROM task_groups WHERE build_hash=? AND status='PENDING'", (build_hash,)
+        )
 
     # =====================================================================
     # worker command queue
@@ -629,6 +729,8 @@ class Database:
             "required_fabric": row["required_fabric"],
             "required_os": row["required_os"],
             "status": row["status"],
+            "cached_from_id": row["cached_from_id"],
+            "build_hash": row["build_hash"],
             "retry_count": row["retry_count"],
             "max_retries": row["max_retries"],
             "metrics": _unjson(row["metrics_json"], None),

@@ -16,6 +16,7 @@ import (
 type fakePlane struct {
 	mu        sync.Mutex
 	events    []SlotEvent
+	builds    []BuildEvent
 	acks      []LeaseAck
 	uploads   map[string]string
 	downloads map[string][]byte
@@ -56,6 +57,23 @@ func (f *fakePlane) UploadObject(_ context.Context, objectPath, filePath string)
 	defer f.mu.Unlock()
 	f.uploads[objectPath] = string(raw)
 	return nil
+}
+
+func (f *fakePlane) SendBuildEvent(_ context.Context, _ string, ev BuildEvent) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.builds = append(f.builds, ev)
+	return nil
+}
+
+func (f *fakePlane) buildStates() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]string, len(f.builds))
+	for i, ev := range f.builds {
+		out[i] = ev.State
+	}
+	return out
 }
 
 func (f *fakePlane) DownloadObject(_ context.Context, objectPath, destPath string) error {

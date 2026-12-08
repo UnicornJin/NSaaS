@@ -38,6 +38,8 @@ logger = logging.getLogger("nsaas.service")
 TERMINAL_GROUP = {"SUCCEEDED", "FAILED", "CACHED", "CANCELLED"}
 TERMINAL_SLOT = {"SUCCEEDED", "FAILED", "ABORTED"}
 MEM_HEADROOM = 1.15
+BUILD_CORES = 4          # builder reservation when no adapter hint exists
+BUILD_MEM_MB = 2048
 
 
 class UnknownNode(LookupError):
@@ -120,6 +122,13 @@ class ClusterService:
                 "UPDATE nodes SET cpu_reserved=0, mem_reserved_mb=0 WHERE node_id=?", (node_id,)
             )
             logger.warning("node %s missed heartbeats -> OFFLINE", node_id)
+            for artifact in self.db.artifacts_by_builder(node_id):
+                logger.warning(
+                    "builder %s went offline mid-build; resetting artifact %s",
+                    node_id,
+                    artifact["build_hash"][:12],
+                )
+                self.db.delete_artifact(str(artifact["build_hash"]))
             rows = self.db.query(
                 """SELECT DISTINCT group_id FROM task_slots
                    WHERE node_id=? AND status IN ('PENDING','RESERVED','BUILDING','RUNNING')""",
@@ -197,7 +206,10 @@ class ClusterService:
                 log_path=event.log_path or slot["log_path"],
                 finished_at=now,
             )
-            self._merge_metrics(group, slot["slot_id"], event)
+            try:
+                self._merge_metrics(group, slot["slot_id"], event)
+            except Exception:  # metrics must never swallow a completion event
+                logger.exception("metrics merge failed for slot %s", slot["slot_id"])
             if event.state == "SUCCEEDED":
                 self._maybe_complete_group(group["group_id"], now)
             else:
@@ -262,19 +274,31 @@ class ClusterService:
                 return
             metrics = {"exit_code": event.exit_code, "ok": event.exit_code == 0}
 
-        current = _unjson(group["metrics_json"], {}) or {}
-        slots_metrics: dict[str, Any] = current.get("slots", {})
-        slots_metrics[str(slot["rank"])] = metrics
-        summary: dict[str, Any] = {
-            "slots": slots_metrics,
-            "ok": all(bool(m.get("ok")) for m in slots_metrics.values()) if slots_metrics else None,
-        }
-        durations = [m.get("duration_sec") for m in slots_metrics.values() if isinstance(m.get("duration_sec"), (int, float))]
-        if durations:
-            summary["duration_sec"] = round(max(durations), 3)
-        if len(slots_metrics) == 1:
-            summary["duration_sec"] = slots_metrics["0"].get("duration_sec", summary.get("duration_sec"))
-        self.db.update_group(group["group_id"], metrics_json=_json(summary))
+        # Slot events are handled concurrently by the threadpool, so the
+        # read-modify-write of metrics_json must happen inside one transaction
+        # or the last writer silently drops the other rank's metrics.
+        with self.db.tx() as conn:
+            row = conn.execute(
+                "SELECT metrics_json FROM task_groups WHERE group_id=?", (group["group_id"],)
+            ).fetchone()
+            current = _unjson(row["metrics_json"], {}) if row is not None else {}
+            slots_metrics: dict[str, Any] = dict(current.get("slots", {}))
+            slots_metrics[str(slot["rank"])] = metrics
+            summary: dict[str, Any] = {
+                "slots": slots_metrics,
+                "ok": all(bool(m.get("ok")) for m in slots_metrics.values()) if slots_metrics else None,
+            }
+            durations = [
+                m.get("duration_sec")
+                for m in slots_metrics.values()
+                if isinstance(m.get("duration_sec"), (int, float))
+            ]
+            if durations:
+                summary["duration_sec"] = round(max(durations), 3)
+            conn.execute(
+                "UPDATE task_groups SET metrics_json=? WHERE group_id=?",
+                (_json(summary), group["group_id"]),
+            )
 
     def _maybe_complete_group(self, group_id: str, now: float) -> None:
         group = self.db.get_group(group_id)
@@ -305,26 +329,132 @@ class ClusterService:
     # scheduling
     # =====================================================================
     def _schedule_pending(self, now: float) -> None:
-        for group in self.db.pending_groups(limit=64):
+        """Two-phase scheduling: gangs first, then single-node tasks.
+
+        Gangs are scheduled first so a stream of single-node work can never
+        starve a K-node job. When a gang cannot gather K nodes *because of
+        single-node load* (but the fabric is physically large enough), its
+        fabric is "held" for the rest of this tick and single-node tasks are
+        steered to other nodes.
+        """
+        groups = self.db.pending_groups(limit=256)
+        gangs = [g for g in groups if int(g["gang_size"]) > 1]
+        singles = [g for g in groups if int(g["gang_size"]) == 1]
+        held = self._schedule_phase(gangs, now, held_fabrics=frozenset())
+        if held:
+            logger.info("fabric hold this tick: %s", sorted(held))
+        self._schedule_phase(singles, now, held_fabrics=held)
+
+    def _schedule_phase(
+        self, groups: list[Any], now: float, held_fabrics: frozenset[str]
+    ) -> frozenset[str]:
+        held: set[str] = set()
+        for group in groups:
             experiment = self.db.get_experiment(group["exp_id"])
             if experiment is None:
                 continue
-            chosen = self._pick_nodes(group, experiment["sim_type"])
-            if len(chosen) < int(group["gang_size"]):
+            sim_type = experiment["sim_type"]
+            params = _unjson(group["params_json"], {})
+            gang_size = int(group["gang_size"])
+            try:
+                adapter = get_adapter(sim_type)
+                resources = adapter.plan_resources(params)
+                build_plan = self._build_plan_for(group, experiment, adapter)
+            except Exception:
+                logger.exception("cannot plan group %s", group["group_id"])
                 continue
-            self._reserve_group(group, experiment, chosen, now)
 
-    def _pick_nodes(self, group: Any, sim_type: str) -> list[Any]:
-        """Return up to ``gang_size`` eligible nodes.
+            strategy = str(params.get("strategy") or build_plan.strategy)
+            candidates = self._eligible_nodes(group, sim_type, resources)
+            if len(candidates) < gang_size:
+                physical = self._eligible_nodes(
+                    group, sim_type, resources, ignore_capacity=True
+                )
+                if gang_size > 1 and group["required_fabric"] and len(physical) >= gang_size:
+                    held.add(str(group["required_fabric"]))
+                continue
 
-        Ordering is "fewest active slots first, then most headroom", so a
-        small-but-idle machine still receives work instead of every task
-        piling onto the biggest host. Generic over any K >= 1: the caller
-        compares ``len(result)`` against ``group.gang_size`` and skips the
-        group when the cluster cannot satisfy the whole gang atomically.
+            if gang_size == 1 and held_fabrics:
+                candidates = [
+                    row
+                    for row in candidates
+                    if not (set(self.db.node_dict(row)["fabrics"]) & held_fabrics)
+                ]
+                if not candidates:
+                    continue
+
+            env_sig, chosen = self._same_env_sig(candidates, gang_size)
+            if chosen is None:
+                continue
+
+            build_hash: str | None = None
+            if strategy == "builder_distribute":
+                build_hash, artifact_path, waiting = self._ensure_artifact(
+                    group, experiment, chosen, build_plan, resources, env_sig, now
+                )
+                if waiting:
+                    if gang_size > 1 and group["required_fabric"]:
+                        held.add(str(group["required_fabric"]))
+                    continue
+                if artifact_path is None and build_hash is None:
+                    continue
+
+            self._reserve_group(group, experiment, chosen, now, build_hash=build_hash)
+
+        return frozenset(held)
+
+    def _build_plan_for(self, group: Any, experiment: Any, adapter: Any) -> Any:
+        snapshot = SnapshotMeta(
+            tree_hash=experiment["tree_hash"],
+            repo_id=experiment["sim_type"],
+            sim_type=experiment["sim_type"],
+            stream_key=experiment["stream_key"],
+            origin_host="control-plane",
+            origin_path="/",
+        )
+        return adapter.make_build_plan(snapshot, experiment["build_profile"], int(group["cores_per_slot"]))
+
+    @staticmethod
+    def _node_env_sig(node: dict[str, Any]) -> str:
+        return f"{node['os']}/{node['arch']}/{node['libc_sig']}"
+
+    def _same_env_sig(self, candidates: list[Any], gang_size: int) -> tuple[str | None, list[Any] | None]:
+        """Pick K nodes that share one ``env_sig`` so a single artifact is valid."""
+        if not candidates:
+            return None, None
+        if gang_size == 1:
+            node = self.db.node_dict(candidates[0])
+            return self._node_env_sig(node), [candidates[0]]
+        buckets: dict[str, list[Any]] = {}
+        order: list[str] = []
+        for row in candidates:
+            sig = self._node_env_sig(self.db.node_dict(row))
+            if sig not in buckets:
+                buckets[sig] = []
+                order.append(sig)
+            buckets[sig].append(row)
+        for sig in order:
+            if len(buckets[sig]) >= gang_size:
+                return sig, buckets[sig][:gang_size]
+        return None, None
+
+    def _eligible_nodes(
+        self,
+        group: Any,
+        sim_type: str,
+        resources: Any,
+        *,
+        ignore_capacity: bool = False,
+    ) -> list[Any]:
+        """Hard filters + optional capacity check, best candidate first.
+
+        Ordering is "fewest active slots, then most headroom", so a
+        small-but-idle machine still receives work. Generic over any K >= 1.
         """
         gang_size = int(group["gang_size"])
         fabric = group["required_fabric"]
+        # The task_groups row is the authoritative reservation contract (set at
+        # submit time); adapter resources are only used for port planning.
         need_cpu = int(group["cores_per_slot"])
         need_mem = int(group["mem_mb_per_slot"]) * MEM_HEADROOM
         required_os = group["required_os"] or "linux"
@@ -341,31 +471,201 @@ class ClusterService:
                 continue
             if node["disk_free_gb"] < node["disk_floor_gb"]:
                 continue
-            avail_cpu = node["cpu_free"] - node["cpu_reserved"]
-            avail_mem = node["mem_free_mb"] - node["mem_reserved_mb"]
-            if avail_cpu < need_cpu or avail_mem < need_mem:
-                continue
             if gang_size > 1:
                 if node["tier"] != "stable":
                     continue
                 if not fabric or fabric not in node["fabrics"]:
                     continue
+            avail_cpu = node["cpu_free"] - node["cpu_reserved"]
+            avail_mem = node["mem_free_mb"] - node["mem_reserved_mb"]
+            if not ignore_capacity and (avail_cpu < need_cpu or avail_mem < need_mem):
+                continue
             cpu_total = max(1, node["cpu_total"])
             mem_total = max(1, node["mem_total_mb"])
             headroom = min(
-                (avail_cpu - need_cpu) / cpu_total,
-                (avail_mem - need_mem) / mem_total,
+                (max(0, avail_cpu) - need_cpu) / cpu_total,
+                (max(0, avail_mem) - need_mem) / mem_total,
             )
             scored.append((active.get(node["node_id"], 0), headroom, node["node_id"], row))
 
         scored.sort(key=lambda item: (item[0], -item[1], item[2]))
-        return [row for _, _, _, row in scored[:gang_size]]
+        return [item[3] for item in scored]
 
-    def _reserve_group(self, group: Any, experiment: Any, nodes: list[Any], now: float) -> None:
+    # =====================================================================
+    # builder_distribute: single-flight artifact builds
+    # =====================================================================
+    def artifact_build_hash(self, tree_hash: str, sim_type: str, build_profile: str, env_sig: str) -> str:
+        material = f"{tree_hash}{sim_type}{build_profile}{env_sig}"
+        return __import__("hashlib").sha256(material.encode("utf-8")).hexdigest()
+
+    def _ensure_artifact(
+        self,
+        group: Any,
+        experiment: Any,
+        chosen: list[Any],
+        build_plan: Any,
+        resources: Any,
+        env_sig: str | None,
+        now: float,
+    ) -> tuple[str | None, str | None, bool]:
+        """Return ``(build_hash, artifact_path, waiting)``.
+
+        Exactly one task triggers the build for a given ``build_hash``; every
+        other group that needs it simply waits for the next tick.
+        """
+        if not env_sig:
+            return None, None, True
+        build_hash = self.artifact_build_hash(
+            experiment["tree_hash"], experiment["sim_type"], experiment["build_profile"], env_sig
+        )
+        row = self.db.get_artifact(build_hash)
+        if row is not None:
+            # Stamp the hash on the waiting group so a BUILD_FAILED event can
+            # find (and fail) everything that depends on this artifact.
+            if group["build_hash"] != build_hash:
+                self.db.update_group(group["group_id"], build_hash=build_hash)
+            if row["status"] == "READY":
+                return build_hash, row["object_path"], False
+            if row["status"] == "BUILDING":
+                return build_hash, None, True
+            self._fail_group_for_build(
+                group,
+                str(row["build_log_path"] or ""),
+                f"artifact {build_hash[:12]} is FAILED",
+                now,
+            )
+            return build_hash, None, True
+
+        builder = self._pick_builder(chosen)
+        if builder is None:
+            return None, None, True
+        builder_node = self.db.node_dict(builder)
+        build_cpu = max(1, min(BUILD_CORES, max(1, builder_node["cpu_free"] - builder_node["cpu_reserved"])))
+        build_mem = min(BUILD_MEM_MB, max(64, builder_node["mem_free_mb"] - builder_node["mem_reserved_mb"]))
+
+        claimed = self.db.insert_artifact_if_absent(
+            build_hash=build_hash,
+            tree_hash=experiment["tree_hash"],
+            sim_type=experiment["sim_type"],
+            build_profile=experiment["build_profile"],
+            env_sig=env_sig,
+            strategy="builder_distribute",
+            builder_node_id=builder_node["node_id"],
+            reserved_cpu=build_cpu,
+            reserved_mem_mb=build_mem,
+            now=now,
+        )
+        if not claimed:
+            self.db.update_group(group["group_id"], build_hash=build_hash)
+            return build_hash, None, True
+
+        self.db.update_group(group["group_id"], build_hash=build_hash)
+        self.db.adjust_reservation(builder_node["node_id"], build_cpu, build_mem)
+        snapshot_path = f"snapshots/{experiment['tree_hash']}.tar.zst"
+        self.db.enqueue_command(
+            builder_node["node_id"],
+            "RUN_BUILD",
+            {
+                "build_hash": build_hash,
+                "snapshot_path": snapshot_path,
+                "build_plan": build_plan.model_dump(),
+                "cores": build_cpu,
+                "mem_mb": build_mem,
+            },
+            now,
+        )
+        logger.info(
+            "artifact %s BUILDING on %s (%s)", build_hash[:12], builder_node["node_id"], env_sig
+        )
+        return build_hash, None, True
+
+    def _pick_builder(self, candidates: list[Any]) -> Any | None:
+        best: Any | None = None
+        best_cpu = -1
+        for row in candidates:
+            node = self.db.node_dict(row)
+            if node["tier"] != "stable":
+                continue
+            free = node["cpu_free"] - node["cpu_reserved"]
+            if free > best_cpu:
+                best, best_cpu = row, free
+        return best
+
+    def _fail_group_for_build(self, group: Any, log_path: str, message: str, now: float) -> None:
+        if group["status"] != "PENDING":
+            return
+        self.db.update_group(
+            group["group_id"],
+            status="FAILED",
+            finished_at=now,
+            metrics_json=_json(
+                {"build_failed": True, "message": message, "build_log": log_path or None}
+            ),
+        )
+        self.db.finish_experiment_if_done(group["exp_id"], now)
+        logger.error("group %s failed: %s", group["group_id"], message)
+
+    def build_event(self, node_id: str, event: Any) -> None:
+        now = self.clock()
+        artifact = self.db.get_artifact(event.build_hash)
+        if artifact is None or artifact["status"] != "BUILDING":
+            logger.warning("build event for unknown/finished artifact %s", event.build_hash)
+            return
+        builder = str(artifact["builder_node_id"] or "")
+        success = event.state == "BUILD_SUCCEEDED"
+        with self.db.tx() as conn:
+            conn.execute(
+                """UPDATE artifacts SET status=?, object_path=?, build_log_path=?, updated_at=?
+                   WHERE build_hash=?""",
+                (
+                    "READY" if success else "FAILED",
+                    event.object_path if success else None,
+                    event.log_path,
+                    now,
+                    event.build_hash,
+                ),
+            )
+            if builder:
+                conn.execute(
+                    """UPDATE nodes SET cpu_reserved=MAX(0, cpu_reserved-?),
+                                       mem_reserved_mb=MAX(0, mem_reserved_mb-?)
+                       WHERE node_id=?""",
+                    (
+                        int(artifact["reserved_cpu"] or 0),
+                        int(artifact["reserved_mem_mb"] or 0),
+                        builder,
+                    ),
+                )
+        if success:
+            logger.info("artifact %s READY (%s)", event.build_hash[:12], event.object_path)
+            return
+        logger.error("artifact %s FAILED on %s: %s", event.build_hash[:12], node_id, event.message)
+        for group in self.db.pending_groups_for_build(event.build_hash):
+            self._fail_group_for_build(
+                group,
+                event.log_path or "",
+                event.message or "artifact build failed",
+                now,
+            )
+
+    def _reserve_group(
+        self,
+        group: Any,
+        experiment: Any,
+        nodes: list[Any],
+        now: float,
+        *,
+        build_hash: str | None = None,
+    ) -> None:
         group_id = group["group_id"]
         fabric = group["required_fabric"]
         deadline = now + self.settings.lease_ttl
-        self.db.update_group(group_id, status="LEASING", lease_deadline=deadline)
+        params = _unjson(group["params_json"], {})
+        resources = get_adapter(experiment["sim_type"]).plan_resources(params)
+        ports_needed = int(resources.ports_needed)
+        self.db.update_group(
+            group_id, status="LEASING", lease_deadline=deadline, build_hash=build_hash
+        )
 
         for rank, row in enumerate(nodes):
             node = self.db.node_dict(row)
@@ -389,7 +689,6 @@ class ClusterService:
             self.db.adjust_reservation(
                 node["node_id"], int(group["cores_per_slot"]), int(group["mem_mb_per_slot"])
             )
-            params = _unjson(group["params_json"], {})
             self.db.enqueue_command(
                 node["node_id"],
                 "RESERVE_LEASE",
@@ -402,7 +701,7 @@ class ClusterService:
                     "gang_size": int(group["gang_size"]),
                     "cores": int(group["cores_per_slot"]),
                     "mem_mb": int(group["mem_mb_per_slot"]),
-                    "ports_needed": int(params.get("ports", 0) or 0),
+                    "ports_needed": ports_needed,
                     "fabric": fabric,
                     "fabric_ip": fabric_ip,
                     "tier": node["tier"],
@@ -410,9 +709,11 @@ class ClusterService:
                 now,
             )
         logger.info(
-            "group %s LEASING on %s",
+            "group %s LEASING on %s (ports_needed=%d, build=%s)",
             group_id,
             [self.db.node_dict(n)["node_id"] for n in nodes],
+            ports_needed,
+            (build_hash or "-")[:12],
         )
 
     def _start_group(self, group: Any, slots: list[Any], now: float) -> None:
@@ -443,6 +744,18 @@ class ClusterService:
         if build_plan.compile_cmd and experiment["tree_hash"] != "0" * 64:
             snapshot_path = f"snapshots/{experiment['tree_hash']}.tar.zst"
 
+        artifact_path = ""
+        group_build_hash = group["build_hash"] if "build_hash" in group.keys() else None
+        if group_build_hash:
+            artifact = self.db.get_artifact(str(group_build_hash))
+            if artifact is not None and artifact["status"] == "READY":
+                artifact_path = str(artifact["object_path"] or "")
+            elif build_plan.strategy == "builder_distribute":
+                self._abort_group(
+                    group, now, status="FAILED", reason="artifact disappeared before start"
+                )
+                return
+
         for slot in slots:
             node_row = self.db.get_node(slot["node_id"])
             node = self.db.node_dict(node_row) if node_row is not None else {"nice_level": 0}
@@ -466,6 +779,8 @@ class ClusterService:
                     "lease_id": slot["lease_id"],
                     "group_id": group_id,
                     "snapshot_path": snapshot_path,
+                    "artifact_object_path": artifact_path,
+                    "build_hash": group_build_hash or "",
                     "run_plan": run_plan.model_dump(),
                     "build_plan": build_plan.model_dump(),
                 },
@@ -512,7 +827,14 @@ class ClusterService:
         group_id = group["group_id"]
         slots = self.db.slots_for_group(group_id)
         for slot in slots:
-            if slot["status"] == "RUNNING" and abort_running and slot["lease_id"]:
+            node_row = self.db.get_node(slot["node_id"]) if slot["node_id"] else None
+            node_online = node_row is not None and node_row["status"] == "ONLINE"
+            # Gangs only abort surviving ranks (the lost node cannot act, and the
+            # group is being requeued). A single-node job still queues the abort
+            # so a returning worker cleans up its own zombie.
+            if slot["status"] == "RUNNING" and abort_running and slot["lease_id"] and (
+                node_online or int(group["gang_size"]) == 1
+            ):
                 self.db.enqueue_command(
                     slot["node_id"],
                     "ABORT_SLOT",

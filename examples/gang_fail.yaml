@@ -1,0 +1,19 @@
+# Milestone 3 acceptance C.1: application-level gang failure (linked fate).
+#
+# Rank 1 exits with code 3 after 3s; rank 0 sleeps 60s. The Control Plane must
+# ABORT_SLOT rank 0 within a few seconds, leave no processes behind, and mark
+# the group FAILED with retry_count = 0 (application failures are not retried).
+#
+#   nsaas submit examples/gang_fail.yaml --repo examples/gang_proj --stream stream-a
+name: m3-gang-app-failure
+sim_type: days
+repo: examples/gang_proj
+build_profile: release
+seed: 6
+defaults:
+  strategy: builder_distribute
+  binary: gang_sim
+  mem_mb: 1024
+  timeout_sec: 600
+tasks:
+  - { tag: gang-abort, nodes: 2, args: ["--mode", "abort", "--fail-rank", "1", "--fail-after", "3"] }
