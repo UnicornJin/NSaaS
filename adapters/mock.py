@@ -40,7 +40,17 @@ hold = None
 if params["mem_mb"] > 0:
     hold = bytearray(int(params["mem_mb"]) * 1024 * 1024)
     hold[0] = 1
-time.sleep(float(params["sleep_sec"]))
+
+sleep_sec = float(params["sleep_sec"])
+interval = float(params.get("log_every_sec") or 0)
+if interval > 0:
+    ticks = int(sleep_sec / interval)
+    for i in range(ticks):
+        time.sleep(interval)
+        print(f"[mock] tick {i + 1}", flush=True)
+    time.sleep(max(0.0, sleep_sec - ticks * interval))
+else:
+    time.sleep(sleep_sec)
 
 metrics = {
     "tag": params["tag"],
@@ -145,8 +155,12 @@ class MockAdapter:
         mem_mb = int(params.get("mem_mb", 0) or 0)
         if mem_mb < 0:
             raise AdapterError("mem_mb must be >= 0")
+        log_every_sec = float(params.get("log_every_sec", 0) or 0)
+        if log_every_sec < 0:
+            raise AdapterError("log_every_sec must be >= 0")
         tag = str(params.get("tag", "mock"))[:64]
         return {
+            "log_every_sec": log_every_sec,
             "sleep_sec": sleep_sec,
             "fail": bool(params.get("fail", False)),
             "mem_mb": mem_mb,

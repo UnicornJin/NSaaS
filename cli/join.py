@@ -224,10 +224,24 @@ def install_service(os_name: str, binary: Path, config: Path) -> Path:
         encoding="utf-8",
     )
     uid = os.getuid()
-    subprocess.run(["launchctl", "bootout", f"gui/{uid}/com.nsaas.worker"], check=False,
-                   capture_output=True)
-    subprocess.run(["launchctl", "bootstrap", f"gui/{uid}", str(LAUNCHD_PLIST)], check=True)
-    subprocess.run(["launchctl", "enable", f"gui/{uid}/com.nsaas.worker"], check=False)
+    domain = f"gui/{uid}"
+    target = f"{domain}/com.nsaas.worker"
+    subprocess.run(["launchctl", "bootout", target], check=False, capture_output=True)
+    time.sleep(0.5)
+    result = subprocess.run(
+        ["launchctl", "bootstrap", domain, str(LAUNCHD_PLIST)],
+        capture_output=True, text=True,
+    )
+    if result.returncode != 0:
+        # Already loaded (re-join): restart in place so the new config is read.
+        kick = subprocess.run(
+            ["launchctl", "kickstart", "-k", target], capture_output=True, text=True
+        )
+        if kick.returncode != 0:
+            raise subprocess.CalledProcessError(
+                result.returncode, result.args, output=result.stdout, stderr=result.stderr
+            )
+    subprocess.run(["launchctl", "enable", target], check=False)
     return LAUNCHD_PLIST
 
 

@@ -1,0 +1,11 @@
+# Milestone 4 acceptance: one line per second for 8s, used to prove that
+# `nsaas logs -f` streams incrementally instead of waiting for completion.
+name: m4-live-logs
+sim_type: mock
+seed: 31
+defaults:
+  cores: 1
+  mem_mb: 0
+  fail: false
+tasks:
+  - { tag: live, sleep_sec: 8, log_every_sec: 1 }
