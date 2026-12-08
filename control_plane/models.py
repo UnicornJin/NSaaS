@@ -231,6 +231,8 @@ class GroupInfo(BaseModel):
     required_fabric: str | None
     required_os: str
     status: GroupState
+    cached_from_id: str | None = None
+    build_hash: str | None = None
     retry_count: int
     max_retries: int
     metrics: dict[str, Any] | None = None
