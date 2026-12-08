@@ -17,6 +17,7 @@ type fakePlane struct {
 	mu        sync.Mutex
 	events    []SlotEvent
 	builds    []BuildEvent
+	chunks    []LogChunk
 	acks      []LeaseAck
 	uploads   map[string]string
 	downloads map[string][]byte
@@ -57,6 +58,31 @@ func (f *fakePlane) UploadObject(_ context.Context, objectPath, filePath string)
 	defer f.mu.Unlock()
 	f.uploads[objectPath] = string(raw)
 	return nil
+}
+
+func (f *fakePlane) SendLogChunk(_ context.Context, _, _ string, chunk LogChunk) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.chunks = append(f.chunks, chunk)
+	return nil
+}
+
+func (f *fakePlane) chunkCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.chunks)
+}
+
+func (f *fakePlane) chunkText(stream string) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out string
+	for _, chunk := range f.chunks {
+		if chunk.Stream == stream {
+			out += chunk.Data
+		}
+	}
+	return out
 }
 
 func (f *fakePlane) SendBuildEvent(_ context.Context, _ string, ev BuildEvent) error {
@@ -116,9 +142,11 @@ func testAgent(t *testing.T) (*Agent, *fakePlane) {
 		PollWaitSec:  1,
 		ControlPort:  0,
 
-		MaxBuildStreams:  3,
-		BuildLockWaitSec: 60,
-		BuildTimeoutSec:  120,
+		MaxBuildStreams:    3,
+		BuildLockWaitSec:   60,
+		BuildTimeoutSec:    120,
+		MaxCachedArtifacts: 3,
+		KeepFailedSlots:    5,
 	}
 	plane := newFakePlane()
 	agent := NewAgent(cfg)
@@ -242,7 +270,7 @@ func TestSuccessfulSlotUploadsLogsAndResult(t *testing.T) {
 	payload := StartSlotPayload{
 		SlotID: slotID,
 		RunPlan: RunPlan{
-			Argv:         []string{"/bin/sh", "-c", "echo hello > metrics.json; echo out; echo err >&2"},
+			Argv:         []string{"/bin/sh", "-c", "cat input.txt; echo hello > metrics.json; echo out; echo err >&2"},
 			Cwd:          "{SLOT_DIR}",
 			FilesToWrite: map[string]string{"input.txt": "payload"},
 			CollectGlobs: []string{"metrics.json"},
@@ -253,12 +281,13 @@ func TestSuccessfulSlotUploadsLogsAndResult(t *testing.T) {
 	if got := plane.states(); len(got) != 2 || got[0] != "RUNNING" || got[1] != "SUCCEEDED" {
 		t.Fatalf("unexpected states: %v", got)
 	}
-	slotDir := filepath.Join(agent.cfg.WorkDir, "slots", slotID)
-	if raw, err := os.ReadFile(filepath.Join(slotDir, "input.txt")); err != nil || string(raw) != "payload" {
-		t.Fatalf("files_to_write not materialized: %q %v", raw, err)
+	// files_to_write is proven through stdout (the slot dir is GC'd on success).
+	stdout := plane.uploads["logs/"+slotID+"/stdout.log"]
+	if !strings.Contains(stdout, "payload") || !strings.Contains(stdout, "out") {
+		t.Fatalf("files_to_write / stdout not captured: %q", stdout)
 	}
-	if raw, err := os.ReadFile(filepath.Join(slotDir, "stdout.log")); err != nil || !strings.Contains(string(raw), "out") {
-		t.Fatalf("stdout.log missing content: %q %v", raw, err)
+	if _, err := os.Stat(filepath.Join(agent.cfg.WorkDir, "slots", slotID)); !os.IsNotExist(err) {
+		t.Fatal("successful slot directory should have been garbage collected")
 	}
 	for _, path := range []string{
 		"logs/" + slotID + "/stdout.log",

@@ -103,6 +103,8 @@ class DaysAdapter:
             compile_cmd=["/bin/sh", "-c", script],
             env={"CARGO_TERM_COLOR": "never"},
             preserve_paths=["target"],
+            build_cores=8,
+            build_mem_mb=6144,
             artifact_globs=list(DEFAULT_ARTIFACT_GLOBS),
         )
 

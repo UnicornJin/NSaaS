@@ -13,6 +13,7 @@ from control_plane.models import (
     HeartbeatRequest,
     HeartbeatResponse,
     LeaseAck,
+    LogChunk,
     NodeRegister,
     SlotEvent,
 )
@@ -67,6 +68,19 @@ async def poll_commands(
 def lease_ack(node_id: str, lease_id: str, ack: LeaseAck, request: Request) -> LeaseAck:
     ack = ack.model_copy(update={"lease_id": lease_id})
     return request.app.state.service.lease_ack(node_id, ack)
+
+
+@router.post("/{node_id}/slots/{slot_id}/log_chunk")
+def log_chunk(node_id: str, slot_id: str, chunk: LogChunk, request: Request) -> dict[str, object]:
+    """Append a live log chunk (workers push up to 64 KiB every ~2s)."""
+    logs = request.app.state.logs
+    if not logs.safe_slot_id(slot_id):
+        raise HTTPException(status_code=400, detail="invalid slot id")
+    try:
+        size = logs.append(slot_id, chunk.stream, chunk.data)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    return {"ok": True, "next_offset": size}
 
 
 @router.post("/{node_id}/builds/{build_hash}/event")

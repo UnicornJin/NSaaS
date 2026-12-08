@@ -76,6 +76,8 @@ class HTSimAdapter:
             compile_cmd=["/bin/sh", "-c", script],
             env={"MAKEFLAGS": ""},
             preserve_paths=preserve,
+            build_cores=4,
+            build_mem_mb=2048,
             artifact_globs=["**/htsim_*"],
         )
 

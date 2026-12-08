@@ -10,6 +10,7 @@ import io
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -39,8 +40,10 @@ app = typer.Typer(
     no_args_is_help=True,
     add_completion=False,
 )
-worker_app = typer.Typer(help="Pause/resume workers", no_args_is_help=True)
+worker_app = typer.Typer(help="Pause/resume/install workers", no_args_is_help=True)
+cluster_app = typer.Typer(help="Cluster management", no_args_is_help=True)
 app.add_typer(worker_app, name="worker")
+app.add_typer(cluster_app, name="cluster")
 
 console = Console(width=None if sys.stdout.isatty() else 200)
 TERMINAL_EXP = {"COMPLETED", "FAILED", "CANCELLED"}
@@ -252,7 +255,21 @@ def status_cmd(exp_id: str = typer.Argument(...)) -> None:
         except ApiError as exc:
             _fail(exc)
             return
-    console.print(_experiment_table(exp))
+    table = _experiment_table(exp)
+    console.print(table)
+    _print_build_hints(exp)
+
+
+def _print_build_hints(exp: dict[str, Any]) -> None:
+    hints = []
+    for group in exp.get("groups", []):
+        metrics = group.get("metrics") or {}
+        if group.get("build_hash") and metrics.get("build_failed"):
+            hints.append(group["build_hash"])
+    if hints:
+        console.print("[dim]failed builds (compile logs):[/dim]")
+        for build_hash in sorted(set(hints)):
+            console.print(f"  nsaas logs --build {build_hash}")
 
 
 @app.command("watch")
@@ -279,16 +296,60 @@ def watch_cmd(
 
 @app.command("logs")
 def logs_cmd(
-    slot_id: str = typer.Argument(...),
+    slot_id: str = typer.Argument(None, help="slot id (omit with --build)"),
     stream: str = typer.Option("stdout", "--stream", help="stdout|stderr"),
     tail: int = typer.Option(200, "--tail", min=0),
+    follow: bool = typer.Option(False, "--follow", "-f", help="stream until the slot finishes"),
+    build: str = typer.Option(None, "--build", help="show a builder_distribute compile log"),
 ) -> None:
-    """Print a slot's captured output."""
+    """Print (or stream) a slot's output, or a build log."""
     with _api() as api:
+        if build:
+            try:
+                sys.stdout.write(api.build_log(build))
+            except ApiError as exc:
+                _fail(exc)
+            return
+        if not slot_id:
+            _fail(ValueError("provide a slot id or --build <build_hash>"))
+            return
+        if not follow:
+            try:
+                console.print(api.logs(slot_id, stream=stream, tail=tail), highlight=False, markup=False)
+            except ApiError as exc:
+                _fail(exc)
+            return
+        _follow_logs(api, slot_id, stream)
+
+
+def _follow_logs(api: Api, slot_id: str, stream: str) -> None:
+    terminal = {"SUCCEEDED", "FAILED", "ABORTED", "CANCELLED"}
+    offset = 0
+    while True:
         try:
-            console.print(api.logs(slot_id, stream=stream, tail=tail), highlight=False, markup=False)
+            payload = api.log_chunk(slot_id, stream, offset)
         except ApiError as exc:
             _fail(exc)
+            return
+        data = payload.get("data") or ""
+        offset = int(payload.get("next_offset", offset))
+        if data:
+            sys.stdout.write(data)
+            sys.stdout.flush()
+        status = payload.get("status", "UNKNOWN")
+        if status in terminal:
+            # One extra poll catches bytes written between the last chunk and
+            # the terminal event.
+            try:
+                tail_payload = api.log_chunk(slot_id, stream, offset)
+            except ApiError:
+                tail_payload = {"data": "", "next_offset": offset}
+            if tail_payload.get("data"):
+                sys.stdout.write(tail_payload["data"])
+                sys.stdout.flush()
+            console.print(f"\n[dim]-- {slot_id} {status} --[/dim]")
+            return
+        time.sleep(0.5)
 
 
 @app.command("cancel")
@@ -329,11 +390,308 @@ def pull_cmd(
         _extract_tar_zst(archive, archive.parent)
         extracted += 1
     summary = json.loads((dest / "summary.json").read_text(encoding="utf-8"))
+    parquet_path = _write_parquet(summary, dest / "metrics.parquet")
     console.print(
         f"pulled [bold]{exp_id}[/bold] -> {dest}  "
         f"({len(summary['groups'])} groups, {extracted} slot archive(s) unpacked)"
     )
-    console.print(f"summary: {dest / 'summary.json'}   metrics: {dest / 'metrics.csv'}")
+    console.print(
+        f"summary: {dest / 'summary.json'}   metrics: {dest / 'metrics.csv'}"
+        f"   parquet: {parquet_path}"
+    )
+
+
+def _flatten(value: Any) -> Any:
+    if isinstance(value, (dict, list, tuple)):
+        return json.dumps(value, sort_keys=True)
+    return value
+
+
+def _write_parquet(summary: dict[str, Any], dest: Path) -> Path:
+    """Flat wide table: one row per slot, params/metrics exploded into columns."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    rows: list[dict[str, Any]] = []
+    for group in summary.get("groups", []):
+        slots = group.get("slots") or []
+        slot_metrics = (group.get("metrics") or {}).get("slots", {})
+        nodes = ",".join(sorted({str(s["node_id"]) for s in slots if s.get("node_id")}))
+        for slot in slots:
+            metrics = slot_metrics.get(str(slot.get("rank")), {}) or {}
+            row: dict[str, Any] = {
+                "exp_id": summary.get("exp_id"),
+                "name": summary.get("name"),
+                "sim_type": summary.get("sim_type"),
+                "group_id": group.get("group_id"),
+                "status": group.get("status"),
+                "cached_from_id": group.get("cached_from_id"),
+                "seed": group.get("seed"),
+                "tree_hash": summary.get("tree_hash"),
+                "stream_key": summary.get("stream_key"),
+                "git_commit": summary.get("git_commit"),
+                "origin_host": summary.get("origin_host"),
+                "slot_id": slot.get("slot_id"),
+                "rank": slot.get("rank"),
+                "node_id": slot.get("node_id"),
+                "slot_status": slot.get("status"),
+                "exit_code": slot.get("exit_code"),
+                "duration_sec": metrics.get("duration_sec"),
+                "nodes": nodes,
+            }
+            for key, value in (group.get("params") or {}).items():
+                row[f"param_{key}"] = _flatten(value)
+            for key, value in metrics.items():
+                if key == "slots":
+                    continue
+                row[f"metric_{key}"] = _flatten(value)
+            rows.append(row)
+
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if not rows:
+        rows = [{"exp_id": summary.get("exp_id"), "status": "EMPTY"}]
+    table = pa.Table.from_pylist(rows)
+    pq.write_table(table, dest)
+    return dest
+
+
+@app.command("gc")
+def gc_cmd(
+    dry_run: bool = typer.Option(False, "--dry-run", help="report what would be deleted"),
+    keep_days: float = typer.Option(None, "--keep-days", help="retention window (default from cluster)"),
+    floor_gb: float = typer.Option(None, "--floor-gb", help="evict oldest until this much free space"),
+) -> None:
+    """Collect garbage from the Control Plane object store (LRU + watermark)."""
+    with _api() as api:
+        try:
+            stats = api.gc(dry_run=dry_run, keep_days=keep_days, floor_gb=floor_gb)
+        except ApiError as exc:
+            _fail(exc)
+            return
+    mode = "[yellow]dry-run[/yellow]" if stats["dry_run"] else "[green]deleted[/green]"
+    console.print(
+        f"{mode} ({stats['triggered_by']}): "
+        f"free {stats['free_gb_before']} -> {stats['free_gb_after']} GiB, "
+        f"freed {stats['megabytes_freed']} MiB"
+    )
+    table = Table(header_style="bold")
+    table.add_column("kind")
+    table.add_column("count")
+    table.add_column("ids / kept")
+    table.add_row("snapshots", str(len(stats["snapshots_deleted"])), ", ".join(s[:12] for s in stats["snapshots_deleted"]) or "-")
+    table.add_row("artifacts", str(len(stats["artifacts_deleted"])), ", ".join(a[:12] for a in stats["artifacts_deleted"]) or "-")
+    table.add_row("protected", f"{stats['protected_snapshots']} snap / {stats['protected_artifacts']} art", "live experiments & BUILDING")
+    table.add_row("retained", f"{stats['snapshots_kept']} snap / {stats['artifacts_kept']} art", f"keep_days={stats['keep_days']}")
+    console.print(table)
+
+
+@app.command("join")
+def join_cmd(
+    control: str = typer.Option(..., "--control", help="http://node-a:8080"),
+    token: str = typer.Option(..., "--token"),
+    role: str = typer.Option("dev", "--role", help="dev or dev,worker"),
+    tier: str = typer.Option("ephemeral", "--tier", help="stable|ephemeral"),
+    fabric: list[str] = typer.Option(None, "--fabric", help="name=ip (repeatable)"),
+    reserve_cpu: int = typer.Option(0, "--reserve-cpu"),
+    reserve_mem: int = typer.Option(0, "--reserve-mem", help="MiB"),
+    disk_floor: int = typer.Option(50, "--disk-floor", help="GiB"),
+    nice: int = typer.Option(0, "--nice"),
+    max_build_streams: int = typer.Option(3, "--max-build-streams"),
+    max_cached_artifacts: int = typer.Option(3, "--max-cached-artifacts"),
+    simulators: str = typer.Option("mock", "--simulators", help="comma separated"),
+    binary: Path = typer.Option(None, "--binary", help="local worker binary (else download)"),
+    node_id: str = typer.Option(None, "--node-id"),
+    no_service: bool = typer.Option(False, "--no-service", help="write config only"),
+) -> None:
+    """Enrol this machine as a dev and/or worker node."""
+    from cli.join import (
+        check_connectivity,
+        detect_arch,
+        detect_fabrics,
+        detect_libc_sig,
+        detect_os,
+        ensure_binary,
+        install_service,
+        wait_for_registration,
+        write_cli_config,
+        write_worker_config,
+    )
+
+    roles = [r.strip() for r in role.split(",") if r.strip()]
+    if "dev" not in roles:
+        roles.insert(0, "dev")
+    os_name, arch = detect_os(), detect_arch()
+    local_node = node_id or os.uname().nodename.split(".")[0]
+
+    console.print(f"joining [bold]{control}[/bold] as {','.join(roles)} ({os_name}/{arch})")
+    try:
+        nodes = check_connectivity(control, token)
+        _ = nodes
+    except Exception as exc:
+        _fail(ValueError(f"cannot reach control plane: {exc}"))
+        return
+
+    cfg_path = write_cli_config(control, token, local_node if "worker" in roles else None)
+    console.print(f"wrote {cfg_path}")
+
+    if "worker" not in roles:
+        console.print("[green]dev node enrolled[/green] (no worker service installed)")
+        return
+
+    try:
+        fabrics = detect_fabrics(fabric)
+    except ValueError as exc:
+        _fail(exc)
+        return
+    worker_cfg = write_worker_config(
+        node_id=local_node,
+        control=control,
+        token=token,
+        tier=tier,
+        fabrics=fabrics,
+        simulators=[s.strip() for s in simulators.split(",") if s.strip()],
+        reserve_cpu=reserve_cpu,
+        reserve_mem=reserve_mem,
+        disk_floor=disk_floor,
+        nice=nice,
+        max_build_streams=max_build_streams,
+        max_cached_artifacts=max_cached_artifacts,
+    )
+    console.print(f"wrote {worker_cfg}  (tier={tier}, fabrics={fabrics}, libc={detect_libc_sig()})")
+
+    if no_service:
+        console.print("[yellow]--no-service[/yellow]: worker binary/config written but no service installed")
+        return
+
+    try:
+        worker_bin = ensure_binary(binary, control, token, os_name, arch)
+    except Exception as exc:
+        _fail(ValueError(f"cannot obtain worker binary: {exc}"))
+        return
+    console.print(f"worker binary: {worker_bin}")
+
+    try:
+        unit = install_service(os_name, worker_bin, worker_cfg)
+    except subprocess.CalledProcessError as exc:
+        _fail(ValueError(f"service installation failed: {exc}"))
+        return
+    console.print(f"service installed: {unit}")
+
+    node = wait_for_registration(control, token, local_node)
+    if node:
+        console.print(
+            f"[green]{local_node} registered[/green]: status={node['status']} "
+            f"tier={node['tier']} arch={node['arch']}"
+        )
+    else:
+        console.print(f"[yellow]warning[/yellow]: {local_node} not visible yet; check service logs")
+
+
+@cluster_app.command("deploy")
+def cluster_deploy_cmd(
+    force: bool = typer.Option(False, "--force", help="skip the fast-forward guard"),
+    allow_dirty: bool = typer.Option(False, "--allow-dirty", help="allow uncommitted changes"),
+    drain_timeout: float = typer.Option(30.0, "--drain-timeout"),
+    control_host: str = typer.Option("node-a", "--control-host"),
+    remote_dir: str = typer.Option("nsaas", "--remote-dir"),
+    dry_run: bool = typer.Option(False, "--dry-run", help="run the guards and print the plan"),
+    repo_root: Path = typer.Option(None, "--repo-root", help="git worktree to deploy (default: this checkout)"),
+) -> None:
+    """Guarded rolling deployment of the control plane and all workers."""
+    from cli import deploy as dep
+
+    cfg = Config.load()
+    root = Path(repo_root).expanduser().resolve() if repo_root else dep.repo_root()
+    head = dep.current_commit(root)
+    with Api(cfg) as api:
+        try:
+            version = api.version()
+        except ApiError as exc:
+            _fail(exc)
+            return
+        try:
+            warnings = dep.guard(
+                deployed_commit=str(version.get("deployed_commit", "")),
+                head=head,
+                root=root,
+                force=force,
+                allow_dirty=allow_dirty,
+            )
+        except dep.DeployError as exc:
+            _fail(exc)
+            return
+        for warning in warnings:
+            console.print(f"[yellow]warning[/yellow]: {warning}")
+        console.print(
+            f"deployed=[bold]{str(version.get('deployed_commit'))[:7]}[/bold] "
+            f"local=[bold]{dep.short(head)}[/bold]"
+        )
+
+        nodes = api.nodes()
+        targets = sorted({(n["os"], n["arch"]) for n in nodes} | {("linux", "amd64"), ("darwin", "arm64")})
+        console.print(f"targets: {', '.join(f'{o}/{a}' for o, a in targets)}; nodes: {len(nodes)}")
+        if dry_run:
+            console.print("[yellow]dry-run[/yellow]: guards passed; nothing deployed")
+            return
+
+        dist = root / "dist"
+        binaries: dict[str, Path] = {}
+        built: list[Path] = []
+        for os_name, arch in targets:
+            console.print(f"building {os_name}/{arch} worker")
+            path = dep.build_worker(root, os_name, arch, dist)
+            binaries[f"{os_name}/{arch}"] = path
+            built.append(path)
+
+        try:
+            dep.upload_binaries(cfg.control_url, cfg.token, built)
+            console.print(f"uploaded {len(built)} worker binaries for `nsaas join`")
+            console.print(f"syncing sources to {control_host}:~/{remote_dir}")
+            dep.sync_sources(root, control_host, remote_dir)
+            dep.update_control_plane(control_host, remote_dir, head, cfg.token)
+            health = dep.wait_healthz(control_host)
+            console.print(f"control plane healthy: {health.get('deployed_commit', '')[:7]}")
+            dep.rolling_update(
+                base_url=cfg.control_url,
+                token=cfg.token,
+                nodes=nodes,
+                binaries=binaries,
+                drain_timeout=drain_timeout,
+                agent_version=dep.WORKER_VERSION,
+                log=lambda msg: console.print(f"  {msg}"),
+            )
+            version = api.version()
+            nodes_after = api.nodes()
+        except dep.DeployError as exc:
+            _fail(exc)
+            return
+
+    offline = [n["node_id"] for n in nodes_after if n["status"] == "OFFLINE"]
+    console.print(
+        f"[green]deployed {dep.short(head)}[/green]: cluster reports "
+        f"{version.get('deployed_commit', '')[:7]}, "
+        f"{sum(1 for n in nodes_after if n['status'] == 'ONLINE')} ONLINE, "
+        f"{sum(1 for n in nodes_after if n['status'] == 'PAUSED')} PAUSED"
+    )
+    if offline:
+        _fail(ValueError(f"nodes offline after deploy: {', '.join(offline)}"))
+
+
+@worker_app.command("uninstall")
+def worker_uninstall_cmd(
+    remove_binary: bool = typer.Option(False, "--remove-binary"),
+) -> None:
+    """Stop and remove the worker service (systemd --user or launchd)."""
+    from cli.join import WORKER_BIN, uninstall_service
+
+    removed = uninstall_service()
+    if not removed:
+        console.print("no worker service installed")
+    for path in removed:
+        console.print(f"removed {path}")
+    if remove_binary and WORKER_BIN.exists():
+        WORKER_BIN.unlink()
+        console.print(f"removed {WORKER_BIN}")
 
 
 @worker_app.command("pause")

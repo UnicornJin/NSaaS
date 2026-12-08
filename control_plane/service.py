@@ -38,8 +38,8 @@ logger = logging.getLogger("nsaas.service")
 TERMINAL_GROUP = {"SUCCEEDED", "FAILED", "CACHED", "CANCELLED"}
 TERMINAL_SLOT = {"SUCCEEDED", "FAILED", "ABORTED"}
 MEM_HEADROOM = 1.15
-BUILD_CORES = 4          # builder reservation when no adapter hint exists
-BUILD_MEM_MB = 2048
+DEFAULT_BUILD_CORES = 4
+DEFAULT_BUILD_MEM_MB = 2048
 
 
 class UnknownNode(LookupError):
@@ -540,8 +540,10 @@ class ClusterService:
         if builder is None:
             return None, None, True
         builder_node = self.db.node_dict(builder)
-        build_cpu = max(1, min(BUILD_CORES, max(1, builder_node["cpu_free"] - builder_node["cpu_reserved"])))
-        build_mem = min(BUILD_MEM_MB, max(64, builder_node["mem_free_mb"] - builder_node["mem_reserved_mb"]))
+        want_cpu = int(getattr(build_plan, "build_cores", DEFAULT_BUILD_CORES) or DEFAULT_BUILD_CORES)
+        want_mem = int(getattr(build_plan, "build_mem_mb", DEFAULT_BUILD_MEM_MB) or DEFAULT_BUILD_MEM_MB)
+        build_cpu = max(1, min(want_cpu, max(1, builder_node["cpu_free"] - builder_node["cpu_reserved"])))
+        build_mem = min(want_mem, max(64, builder_node["mem_free_mb"] - builder_node["mem_reserved_mb"]))
 
         claimed = self.db.insert_artifact_if_absent(
             build_hash=build_hash,

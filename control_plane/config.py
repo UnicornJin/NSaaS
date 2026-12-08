@@ -33,6 +33,9 @@ class Settings:
     api_version: str = "1"
     deployed_commit: str = "unknown"
     allow_insecure: bool = False
+    gc_keep_days: float = 14.0
+    gc_floor_gb: float = 80.0
+    gc_interval_sec: float = 21600.0
 
     def __post_init__(self) -> None:
         self.data_dir = Path(self.data_dir).expanduser()
@@ -84,5 +87,8 @@ class Settings:
             scheduler_interval=float(pick("NSAAS_SCHEDULER_INTERVAL", "scheduler_interval", 1.0)),
             deployed_commit=str(pick("NSAAS_DEPLOYED_COMMIT", "deployed_commit", "unknown")),
             allow_insecure=str(pick("NSAAS_ALLOW_INSECURE", "allow_insecure", "0")) in {"1", "true", "yes"},
+            gc_keep_days=float(pick("NSAAS_GC_KEEP_DAYS", "gc_keep_days", 14.0)),
+            gc_floor_gb=float(pick("NSAAS_GC_FLOOR_GB", "gc_floor_gb", 80.0)),
+            gc_interval_sec=float(pick("NSAAS_GC_INTERVAL_SEC", "gc_interval_sec", 21600.0)),
         )
         return settings

@@ -36,13 +36,17 @@ type Config struct {
 	BuildLockWaitSec int `yaml:"build_lock_wait_sec"`
 	BuildTimeoutSec  int `yaml:"build_timeout_sec"`
 
+	// Local disk hygiene.
+	MaxCachedArtifacts int `yaml:"max_cached_artifacts"`
+	KeepFailedSlots    int `yaml:"keep_failed_slots"`
+
 	// Optional overrides; detected automatically when empty.
 	OS      string `yaml:"os"`
 	Arch    string `yaml:"arch"`
 	LibcSig string `yaml:"libc_sig"`
 }
 
-const agentVersion = "0.1.0"
+const agentVersion = "0.2.0"
 
 func defaultConfigPath() string {
 	if path := os.Getenv("NSAAS_WORKER_CONFIG"); path != "" {
@@ -120,6 +124,12 @@ func LoadConfig(path string) (Config, error) {
 	}
 	if cfg.BuildTimeoutSec <= 0 {
 		cfg.BuildTimeoutSec = 3600
+	}
+	if cfg.MaxCachedArtifacts <= 0 {
+		cfg.MaxCachedArtifacts = 3
+	}
+	if cfg.KeepFailedSlots <= 0 {
+		cfg.KeepFailedSlots = 5
 	}
 	cfg.ControlURL = strings.TrimRight(cfg.ControlURL, "/")
 	return cfg, nil

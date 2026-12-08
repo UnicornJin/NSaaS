@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // Concurrent leases on the same host must never be handed the same port.
@@ -256,5 +257,45 @@ func TestStartWithArtifactSkipsCompile(t *testing.T) {
 	}
 	if got := plane.states(); len(got) != 2 || got[0] != "RUNNING" || got[1] != "SUCCEEDED" {
 		t.Fatalf("unexpected states: %v", got)
+	}
+}
+
+// Live logs: chunks must reach the control plane while the slot is still
+// running, not only at completion.
+func TestLogStreamPushesIncrementalChunks(t *testing.T) {
+	agent, plane := testAgent(t)
+	payload := StartSlotPayload{
+		SlotID: "slot_logs",
+		RunPlan: RunPlan{
+			Argv: []string{"/bin/sh", "-c", "for i in 1 2 3; do echo line$i; sleep 1; done; echo oops >&2"},
+			Cwd:  "{SLOT_DIR}",
+		},
+	}
+	done := make(chan struct{})
+	go func() {
+		agent.handleStart(context.Background(), payload)
+		close(done)
+	}()
+
+	if !waitFor(t, 5*time.Second, func() bool { return agent.runningCount() == 1 }) {
+		t.Fatal("slot did not start")
+	}
+	if !waitFor(t, 4*time.Second, func() bool { return plane.chunkCount() > 0 }) {
+		t.Fatal("no log chunk arrived while the slot was still running")
+	}
+	select {
+	case <-done:
+	case <-time.After(30 * time.Second):
+		t.Fatal("slot did not finish")
+	}
+
+	stdout := plane.chunkText("stdout")
+	for _, want := range []string{"line1", "line2", "line3"} {
+		if !strings.Contains(stdout, want) {
+			t.Fatalf("streamed stdout missing %q: %q", want, stdout)
+		}
+	}
+	if !strings.Contains(plane.chunkText("stderr"), "oops") {
+		t.Fatalf("streamed stderr missing content: %q", plane.chunkText("stderr"))
 	}
 }

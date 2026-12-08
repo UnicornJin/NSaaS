@@ -152,5 +152,33 @@ class Api:
         )
         return response.text
 
+    def put_object(self, object_path: str, file_path: Path) -> dict[str, Any]:
+        with file_path.open("rb") as fh:
+            response = self._request(
+                "PUT",
+                f"/api/v1/objects/{object_path}",
+                content=fh,
+                headers={"Content-Type": "application/octet-stream"},
+                timeout=600.0,
+            )
+        return response.json()
+
+    def gc(self, dry_run: bool, keep_days: float | None = None, floor_gb: float | None = None) -> dict[str, Any]:
+        return self.post_json(
+            "/api/v1/cluster/gc",
+            {"dry_run": dry_run, "keep_days": keep_days, "floor_gb": floor_gb},
+        )
+
+    def log_chunk(self, slot_id: str, stream: str, offset: int) -> dict[str, Any]:
+        return self.get_json(
+            f"/api/v1/slots/{slot_id}/logs", params={"stream": stream, "offset": offset}
+        )
+
+    def build_info(self, build_hash: str) -> dict[str, Any]:
+        return self.get_json(f"/api/v1/builds/{build_hash}")
+
+    def build_log(self, build_hash: str) -> str:
+        return self._request("GET", f"/api/v1/builds/{build_hash}/log").text
+
     def download(self, exp_id: str) -> bytes:
         return self.get_bytes(f"/api/v1/experiments/{exp_id}/download")

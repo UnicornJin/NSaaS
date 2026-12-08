@@ -13,7 +13,7 @@ from typing import Any
 
 from adapters.registry import UnknownSimulator
 from fastapi import APIRouter, HTTPException, Query, Request, status
-from fastapi.responses import PlainTextResponse, Response
+from fastapi.responses import FileResponse, PlainTextResponse, Response
 from pydantic import BaseModel
 
 from control_plane.models import (
@@ -30,6 +30,12 @@ from control_plane.spec import MOCK_TREE_HASH, SpecError, parse_spec
 logger = logging.getLogger("nsaas.api.client")
 
 router = APIRouter(tags=["cluster"])
+
+
+class GcRequest(BaseModel):
+    dry_run: bool = True
+    keep_days: float | None = None
+    floor_gb: float | None = None
 
 
 class ExperimentSubmit(BaseModel):
@@ -51,6 +57,27 @@ def cluster_version(request: Request) -> ClusterVersion:
         deployed_commit=settings.deployed_commit,
         deployed_at=request.app.state.deployed_at,
         api_version=settings.api_version,
+    )
+
+
+@router.get("/cluster/worker-binary")
+def worker_binary(
+    request: Request,
+    os_name: str = Query(alias="os", pattern="^(linux|darwin)$"),
+    arch: str = Query(pattern="^(amd64|arm64)$"),
+) -> FileResponse:
+    """Serve the latest cross-compiled worker so `nsaas join` needs no Go."""
+    store = request.app.state.store
+    path = f"binaries/nsaas-worker-{os_name}-{arch}"
+    if not store.exists(path):
+        raise HTTPException(
+            status_code=404,
+            detail=f"no worker binary for {os_name}/{arch}; run `nsaas cluster deploy` first",
+        )
+    return FileResponse(
+        store.resolve(path),
+        media_type="application/octet-stream",
+        filename=f"nsaas-worker-{os_name}-{arch}",
     )
 
 
@@ -85,6 +112,23 @@ def set_node_state(node_id: str, body: NodeStateRequest, request: Request) -> No
         **node,
         seconds_since_heartbeat=round(max(0.0, time.time() - float(node["last_heartbeat"])), 1),
     )
+
+
+@router.post("/cluster/gc")
+def run_gc(body: GcRequest, request: Request) -> dict[str, Any]:
+    """LRU storage GC. Live experiments are hard-protected (never deleted)."""
+    from control_plane.gc import collect_garbage
+
+    settings = request.app.state.settings
+    stats = collect_garbage(
+        request.app.state.db,
+        request.app.state.store,
+        keep_days=body.keep_days if body.keep_days is not None else settings.gc_keep_days,
+        floor_gb=body.floor_gb if body.floor_gb is not None else settings.gc_floor_gb,
+        dry_run=body.dry_run,
+    )
+    logger.info("gc(dry_run=%s): %s", body.dry_run, stats.as_dict())
+    return stats.as_dict()
 
 
 # ---------------------------------------------------------------------------
@@ -123,6 +167,37 @@ def submit_experiment(body: ExperimentSubmit, request: Request) -> ExperimentSub
     )
 
 
+@router.get("/experiments")
+def list_experiments(request: Request, limit: int = Query(default=100, ge=1, le=1000)) -> list[dict[str, Any]]:
+    """Recent experiments (dashboard / CLI listing)."""
+    db = request.app.state.db
+    rows = db.query(
+        "SELECT * FROM experiments ORDER BY created_at DESC LIMIT ?", (limit,)
+    )
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        snapshot = db.query_one(
+            "SELECT origin_host, git_commit FROM snapshots WHERE tree_hash=?", (row["tree_hash"],)
+        )
+        out.append(
+            {
+                "exp_id": row["exp_id"],
+                "name": row["name"],
+                "sim_type": row["sim_type"],
+                "stream_key": row["stream_key"],
+                "tree_hash": row["tree_hash"],
+                "status": row["status"],
+                "created_at": row["created_at"],
+                "finished_at": row["finished_at"],
+                "created_by_host": row["created_by_host"],
+                "origin_host": (snapshot["origin_host"] if snapshot is not None else row["created_by_host"]),
+                "git_commit": (snapshot["git_commit"] if snapshot is not None else None),
+                "counts": db.count_groups(str(row["exp_id"])),
+            }
+        )
+    return out
+
+
 @router.get("/experiments/{exp_id}", response_model=ExperimentInfo)
 def get_experiment(exp_id: str, request: Request) -> ExperimentInfo:
     db = request.app.state.db
@@ -158,32 +233,98 @@ def cancel_experiment(exp_id: str, request: Request) -> dict[str, Any]:
     return {"exp_id": exp_id, "cancelled_groups": cancelled}
 
 
-@router.get("/slots/{slot_id}/logs", response_class=PlainTextResponse)
+@router.get("/slots/{slot_id}/logs")
 def slot_logs(
     slot_id: str,
     request: Request,
     stream: str = Query(default="stdout", pattern="^(stdout|stderr)$"),
+    offset: int | None = Query(default=None, ge=0),
     tail: int = Query(default=500, ge=0, le=100000),
-) -> PlainTextResponse:
+):
+    """Slot logs.
+
+    * without ``offset``: plain text (optionally tailed) — the classic form;
+    * with ``offset``: JSON ``{offset, next_offset, data, status}`` used by
+      ``nsaas logs -f`` to stream incrementally while the slot runs.
+    """
     db = request.app.state.db
     store = request.app.state.store
+    logs = request.app.state.logs
     slot = db.get_slot(slot_id)
+    status = slot["status"] if slot is not None else "UNKNOWN"
 
-    candidates: list[str] = []
-    if slot is not None and slot["log_path"]:
-        stored = str(slot["log_path"])
-        if stored.endswith("stdout.log") and stream != "stdout":
-            stored = stored[: -len("stdout.log")] + f"{stream}.log"
-        candidates.append(stored)
-    candidates.append(f"logs/{slot_id}/{stream}.log")
+    def archived() -> str:
+        candidates: list[str] = []
+        if slot is not None and slot["log_path"]:
+            stored = str(slot["log_path"])
+            if stored.endswith("stdout.log") and stream != "stdout":
+                stored = stored[: -len("stdout.log")] + f"{stream}.log"
+            candidates.append(stored)
+        candidates.append(f"logs/{slot_id}/{stream}.log")
+        for path in candidates:
+            if store.exists(path):
+                with store.open_read(path) as fh:
+                    return fh.read().decode("utf-8", errors="replace")
+        return ""
 
-    for path in candidates:
-        if store.exists(path):
-            data = store.open_read(path).read().decode("utf-8", errors="replace")
-            if tail and len(data.splitlines()) > tail:
-                data = "\n".join(data.splitlines()[-tail:]) + "\n"
-            return PlainTextResponse(data)
-    raise HTTPException(status_code=404, detail=f"no {stream} log recorded for slot {slot_id}")
+    if offset is not None:
+        if logs.has(slot_id, stream) or logs.size(slot_id, stream) > 0:
+            data, size = logs.read(slot_id, stream, offset)
+        else:
+            whole = archived()
+            size = len(whole.encode("utf-8"))
+            data = whole.encode("utf-8")[offset:].decode("utf-8", errors="replace")
+        return {
+            "slot_id": slot_id,
+            "stream": stream,
+            "status": status,
+            "offset": offset,
+            "next_offset": max(size, offset + len(data.encode("utf-8"))),
+            "data": data,
+        }
+
+    data = ""
+    if logs.has(slot_id, stream):
+        data, _ = logs.read(slot_id, stream, 0)
+    if not data:
+        data = archived()
+    if not data:
+        raise HTTPException(status_code=404, detail=f"no {stream} log recorded for slot {slot_id}")
+    if tail and len(data.splitlines()) > tail:
+        data = "\n".join(data.splitlines()[-tail:]) + "\n"
+    return PlainTextResponse(data)
+
+
+@router.get("/builds/{build_hash}")
+def build_info(build_hash: str, request: Request) -> dict[str, Any]:
+    artifact = request.app.state.db.get_artifact(build_hash)
+    if artifact is None:
+        raise HTTPException(status_code=404, detail=f"unknown build {build_hash}")
+    return {
+        "build_hash": artifact["build_hash"],
+        "status": artifact["status"],
+        "env_sig": artifact["env_sig"],
+        "builder_node_id": artifact["builder_node_id"],
+        "object_path": artifact["object_path"],
+        "build_log_path": artifact["build_log_path"],
+        "created_at": artifact["created_at"],
+        "updated_at": artifact["updated_at"],
+    }
+
+
+@router.get("/builds/{build_hash}/log")
+def build_log(build_hash: str, request: Request) -> PlainTextResponse:
+    """Compile log of a builder_distribute artifact (per builder node)."""
+    db = request.app.state.db
+    store = request.app.state.store
+    artifact = db.get_artifact(build_hash)
+    if artifact is None:
+        raise HTTPException(status_code=404, detail=f"unknown build {build_hash}")
+    path = artifact["build_log_path"]
+    if not path or not store.exists(str(path)):
+        raise HTTPException(status_code=404, detail="no build log recorded")
+    with store.open_read(str(path)) as fh:
+        return PlainTextResponse(fh.read().decode("utf-8", errors="replace"))
 
 
 @router.get("/experiments/{exp_id}/download")
@@ -195,14 +336,27 @@ def download_experiment(exp_id: str, request: Request) -> Response:
         raise HTTPException(status_code=404, detail=f"unknown experiment {exp_id}")
 
     groups = db.groups_for_experiment(exp_id)
-    summary: dict[str, Any] = {
+    snapshot = db.query_one("SELECT * FROM snapshots WHERE tree_hash=?", (row["tree_hash"],))
+    experiment_meta = {
         "exp_id": exp_id,
         "name": row["name"],
         "sim_type": row["sim_type"],
+        "tree_hash": row["tree_hash"],
+        "stream_key": row["stream_key"],
+        "build_profile": row["build_profile"],
+        "git_commit": snapshot["git_commit"] if snapshot is not None else None,
+        "git_branch": snapshot["git_branch"] if snapshot is not None else None,
+        "origin_host": snapshot["origin_host"] if snapshot is not None else row["created_by_host"],
+        "origin_path": snapshot["origin_path"] if snapshot is not None else None,
+        "created_by_host": row["created_by_host"],
+    }
+    summary: dict[str, Any] = {
+        **experiment_meta,
         "status": row["status"],
         "created_at": row["created_at"],
         "finished_at": row["finished_at"],
         "counts": db.count_groups(exp_id),
+        "experiment": experiment_meta,
         "groups": [],
     }
     rows: list[dict[str, Any]] = []
@@ -238,7 +392,17 @@ def download_experiment(exp_id: str, request: Request) -> Response:
             per_slot = (metrics.get("slots") or {}).get(str(slot["rank"]), {})
             rows.append(
                 {
+                    "exp_id": exp_id,
                     "group_id": group["group_id"],
+                    "group_status": gd_status,
+                    "cached_from_id": group["cached_from_id"],
+                    "seed": gd["seed"],
+                    "tree_hash": experiment_meta["tree_hash"],
+                    "stream_key": experiment_meta["stream_key"],
+                    "git_commit": experiment_meta["git_commit"],
+                    "origin_host": experiment_meta["origin_host"],
+                    "cores_per_slot": gd["cores_per_slot"],
+                    "mem_mb_per_slot": gd["mem_mb_per_slot"],
                     "slot_id": slot["slot_id"],
                     "rank": slot["rank"],
                     "node_id": slot["node_id"],

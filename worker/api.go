@@ -23,6 +23,7 @@ type ControlPlane interface {
 	AckLease(ctx context.Context, nodeID string, ack LeaseAck) (LeaseAck, error)
 	SendSlotEvent(ctx context.Context, nodeID string, ev SlotEvent) error
 	SendBuildEvent(ctx context.Context, nodeID string, ev BuildEvent) error
+	SendLogChunk(ctx context.Context, nodeID, slotID string, chunk LogChunk) error
 	UploadObject(ctx context.Context, objectPath, filePath string) error
 	DownloadObject(ctx context.Context, objectPath, destPath string) error
 }
@@ -157,6 +158,13 @@ type RunBuildPayload struct {
 	MemMB        int64     `json:"mem_mb"`
 }
 
+// LogChunk is an incremental stdout/stderr slice.
+type LogChunk struct {
+	Stream string `json:"stream"`
+	Data   string `json:"data"`
+	Offset *int64 `json:"offset,omitempty"`
+}
+
 type BuildEvent struct {
 	BuildHash  string `json:"build_hash"`
 	State      string `json:"state"`
@@ -259,6 +267,12 @@ func (c *Client) AckLease(ctx context.Context, nodeID string, ack LeaseAck) (Lea
 func (c *Client) SendSlotEvent(ctx context.Context, nodeID string, ev SlotEvent) error {
 	path := "/api/v1/workers/" + url.PathEscape(nodeID) + "/slots/" + url.PathEscape(ev.SlotID) + "/event"
 	return c.doJSON(ctx, http.MethodPost, path, ev, nil)
+}
+
+// SendLogChunk appends live log bytes for a running slot.
+func (c *Client) SendLogChunk(ctx context.Context, nodeID, slotID string, chunk LogChunk) error {
+	path := "/api/v1/workers/" + url.PathEscape(nodeID) + "/slots/" + url.PathEscape(slotID) + "/log_chunk"
+	return c.doJSON(ctx, http.MethodPost, path, chunk, nil)
 }
 
 // SendBuildEvent reports the outcome of a RUN_BUILD command.

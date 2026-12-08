@@ -67,6 +67,8 @@ class CMakeAdapter:
             build_profile=profile,
             compile_cmd=["/bin/sh", "-c", script],
             preserve_paths=["build"],
+            build_cores=4,
+            build_mem_mb=2048,
             artifact_globs=["build/**"],
         )
 

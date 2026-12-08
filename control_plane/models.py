@@ -35,6 +35,9 @@ class BuildPlan(BaseModel):
     env: dict[str, str] = Field(default_factory=dict)
     preserve_paths: list[str] = Field(default_factory=list)
     artifact_globs: list[str] = Field(default_factory=list)
+    # Builder resource declaration (replaces the old scheduler constants).
+    build_cores: int = 4
+    build_mem_mb: int = 2048
 
 
 class RunPlan(BaseModel):
@@ -259,6 +262,14 @@ class ExperimentSubmitResponse(BaseModel):
 
 class NodeStateRequest(BaseModel):
     state: Literal["ONLINE", "PAUSED"]
+
+
+class LogChunk(BaseModel):
+    """Incremental stdout/stderr bytes pushed while a slot runs."""
+
+    stream: Literal["stdout", "stderr"] = "stdout"
+    data: str
+    offset: int | None = None
 
 
 class BuildEvent(BaseModel):

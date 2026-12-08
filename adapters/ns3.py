@@ -99,6 +99,8 @@ class NS3Adapter:
             build_profile=profile,
             compile_cmd=["/bin/sh", "-c", script],
             preserve_paths=["build", "cmake-cache"],
+            build_cores=8,
+            build_mem_mb=4096,
             artifact_globs=["build/**"],
         )
 

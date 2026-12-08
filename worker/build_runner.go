@@ -104,6 +104,7 @@ func (a *Agent) ensureArtifact(ctx context.Context, buildHash, objectPath string
 	dir := filepath.Join(a.cfg.WorkDir, "artifacts", sanitizeSegment(buildHash))
 	ready := filepath.Join(dir, ".nsaas", "ready")
 	if _, err := os.Stat(ready); err == nil {
+		touchArtifactLastUsed(dir)
 		return dir, nil
 	}
 
@@ -158,7 +159,9 @@ func (a *Agent) ensureArtifact(ctx context.Context, buildHash, objectPath string
 	if err := os.WriteFile(ready, []byte(buildHash+"\n"), 0o644); err != nil {
 		return "", err
 	}
+	touchArtifactLastUsed(dir)
 	log.Printf("artifact %s cached at %s", shortHash(buildHash), dir)
+	a.gcArtifacts(dir)
 	return dir, nil
 }
 

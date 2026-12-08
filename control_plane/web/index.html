@@ -1,0 +1,309 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>NSaaS · cluster</title>
+<style>
+  :root {
+    --bg: #0b0d12; --panel: #141822; --panel-2: #1b2130; --line: #262d3d;
+    --fg: #e6e9f0; --muted: #8b93a7; --accent: #6ea8fe; --ok: #3ddc97;
+    --warn: #ffcc66; --bad: #ff6b6b; --cache: #9d8cff;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--fg);
+    font: 14px/1.45 ui-sans-serif, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  header {
+    display: flex; gap: 16px; align-items: center; padding: 14px 22px;
+    border-bottom: 1px solid var(--line); background: #0f131b; position: sticky; top: 0; z-index: 5;
+  }
+  header h1 { font-size: 16px; margin: 0; letter-spacing: .3px; }
+  header .meta { color: var(--muted); font-size: 12px; }
+  header .spacer { flex: 1; }
+  input[type=password], input[type=text] {
+    background: var(--panel); color: var(--fg); border: 1px solid var(--line);
+    border-radius: 8px; padding: 7px 10px; font: inherit; min-width: 260px;
+  }
+  button {
+    background: var(--panel-2); color: var(--fg); border: 1px solid var(--line);
+    border-radius: 8px; padding: 7px 12px; font: inherit; cursor: pointer;
+  }
+  button:hover { border-color: var(--accent); }
+  button.primary { background: #1d3a63; border-color: #2b5b9b; }
+  main { padding: 20px 22px 60px; max-width: 1500px; margin: 0 auto; }
+  h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .12em; color: var(--muted); margin: 26px 0 12px; }
+  .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; }
+  .tile { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; }
+  .tile .k { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .1em; }
+  .tile .v { font-size: 22px; font-weight: 600; margin-top: 4px; }
+  .nodes { display: grid; grid-template-columns: repeat(auto-fill, minmax(330px, 1fr)); gap: 12px; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; }
+  .card h3 { margin: 0 0 8px; font-size: 15px; display: flex; align-items: center; gap: 8px; }
+  .pill { font-size: 11px; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--line); color: var(--muted); }
+  .pill.online { color: var(--ok); border-color: #1e4d3a; background: #10241c; }
+  .pill.paused { color: var(--warn); border-color: #4d3f1e; background: #241f10; }
+  .pill.offline { color: var(--bad); border-color: #4d1e1e; background: #241010; }
+  .kv { display: flex; justify-content: space-between; font-size: 12px; color: var(--muted); margin: 3px 0; }
+  .kv b { color: var(--fg); font-weight: 500; }
+  .bar { height: 6px; border-radius: 999px; background: #0e1219; border: 1px solid var(--line); overflow: hidden; margin: 4px 0 8px; }
+  .bar > i { display: block; height: 100%; background: linear-gradient(90deg, #3ddc97, #6ea8fe); }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--line); vertical-align: middle; }
+  th { color: var(--muted); font-weight: 500; font-size: 11px; text-transform: uppercase; letter-spacing: .08em; }
+  tbody tr { cursor: pointer; }
+  tbody tr:hover { background: #171d29; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+  .counts { display: flex; gap: 4px; height: 8px; border-radius: 999px; overflow: hidden; background: #0e1219; min-width: 120px; }
+  .counts > span { display: block; height: 100%; }
+  .c-ok { background: var(--ok); } .c-run { background: var(--accent); }
+  .c-cache { background: var(--cache); } .c-fail { background: var(--bad); } .c-pend { background: #46506a; }
+  .muted { color: var(--muted); }
+  #drawer {
+    position: fixed; inset: 0 0 0 auto; width: min(920px, 96vw); background: #0e1219;
+    border-left: 1px solid var(--line); transform: translateX(102%); transition: transform .18s ease;
+    display: flex; flex-direction: column; z-index: 20;
+  }
+  #drawer.open { transform: translateX(0); }
+  #drawer header { position: static; }
+  #drawer .body { padding: 16px 18px; overflow: auto; flex: 1; }
+  .group { border: 1px solid var(--line); border-radius: 10px; margin-bottom: 10px; background: var(--panel); }
+  .group > .head { display: flex; gap: 10px; align-items: center; padding: 10px 12px; border-bottom: 1px solid var(--line); }
+  .slot { padding: 8px 12px; border-top: 1px dashed var(--line); font-size: 12px; display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+  .slot button { padding: 3px 8px; font-size: 11px; }
+  pre#logbox {
+    margin: 0; padding: 12px; background: #080a0e; border-top: 1px solid var(--line);
+    height: 260px; overflow: auto; font: 12px/1.4 ui-monospace, monospace; white-space: pre-wrap;
+  }
+  .empty { color: var(--muted); padding: 14px; }
+  .status-msg { font-size: 12px; color: var(--muted); }
+</style>
+</head>
+<body>
+<header>
+  <h1>NSaaS</h1>
+  <span class="meta" id="commit">deployed: –</span>
+  <span class="meta" id="lastSync">–</span>
+  <span class="spacer"></span>
+  <input id="token" type="password" placeholder="Bearer token (stored locally)" autocomplete="off" />
+  <button id="saveToken" class="primary">Save</button>
+  <button id="toggle">Pause refresh</button>
+</header>
+
+<main>
+  <div id="error" class="empty" style="display:none"></div>
+
+  <h2>Cluster overview</h2>
+  <div class="tiles">
+    <div class="tile"><div class="k">deployed commit</div><div class="v mono" id="tileCommit">–</div></div>
+    <div class="tile"><div class="k">nodes online</div><div class="v" id="tileNodes">–</div></div>
+    <div class="tile"><div class="k">active experiments</div><div class="v" id="tileActive">–</div></div>
+    <div class="tile"><div class="k">groups running</div><div class="v" id="tileRunning">–</div></div>
+  </div>
+  <div class="nodes" id="nodes"></div>
+
+  <h2>Experiments</h2>
+  <div class="card" style="padding:0;overflow:hidden">
+    <table>
+      <thead>
+        <tr><th>exp_id</th><th>name</th><th>sim</th><th>stream</th><th>tree</th><th>origin</th><th>progress</th><th>status</th><th>elapsed</th></tr>
+      </thead>
+      <tbody id="exps"></tbody>
+    </table>
+  </div>
+</main>
+
+<aside id="drawer">
+  <header>
+    <h1 id="drawerTitle">experiment</h1>
+    <span class="spacer"></span>
+    <button id="closeDrawer">Close</button>
+  </header>
+  <div class="body" id="drawerBody"></div>
+  <pre id="logbox">select a slot to stream its log…</pre>
+</aside>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const state = { token: localStorage.getItem('nsaas.token') || '', paused: false, timer: null, expId: null, logTimer: null, logOffset: 0, logSlot: null };
+$('token').value = state.token;
+
+function saveToken() {
+  state.token = $('token').value.trim();
+  localStorage.setItem('nsaas.token', state.token);
+  refresh();
+}
+$('saveToken').onclick = saveToken;
+$('token').addEventListener('keydown', (e) => { if (e.key === 'Enter') saveToken(); });
+
+$('toggle').onclick = () => {
+  state.paused = !state.paused;
+  $('toggle').textContent = state.paused ? 'Resume refresh' : 'Pause refresh';
+  if (!state.paused) refresh();
+};
+
+async function api(path, opts = {}) {
+  const res = await fetch(path, { ...opts, headers: { Authorization: 'Bearer ' + state.token, ...(opts.headers || {}) } });
+  if (!res.ok) throw new Error(`${path} -> HTTP ${res.status}`);
+  return res.json();
+}
+
+function pct(part, total) { return total > 0 ? Math.max(0, Math.min(100, (part / total) * 100)) : 0; }
+function fmtDur(seconds) {
+  if (seconds == null) return '–';
+  const s = Math.max(0, Math.round(seconds));
+  if (s < 60) return s + 's';
+  const m = Math.floor(s / 60), r = s % 60;
+  if (m < 60) return `${m}m${r.toString().padStart(2, '0')}s`;
+  return `${Math.floor(m / 60)}h${(m % 60).toString().padStart(2, '0')}m`;
+}
+function el(tag, cls, text) { const n = document.createElement(tag); if (cls) n.className = cls; if (text != null) n.textContent = text; return n; }
+
+function renderNodes(nodes) {
+  const wrap = $('nodes'); wrap.innerHTML = '';
+  if (!nodes.length) { wrap.appendChild(el('div', 'empty', 'no nodes registered')); return; }
+  for (const n of nodes) {
+    const card = el('div', 'card');
+    const h = el('h3'); h.appendChild(el('span', null, n.node_id));
+    h.appendChild(el('span', 'pill ' + n.status.toLowerCase(), n.status));
+    h.appendChild(el('span', 'pill', n.tier));
+    card.appendChild(h);
+
+    const memUsed = n.mem_total_mb - n.mem_free_mb;
+    const cpuUsed = n.cpu_total - n.cpu_free;
+    const row = (k, v) => { const d = el('div', 'kv'); d.appendChild(el('span', null, k)); d.appendChild(el('b', null, v)); card.appendChild(d); };
+    row('cpu', `${n.cpu_free}/${n.cpu_total} free · ${n.cpu_reserved} leased`);
+    const cpuBar = el('div', 'bar'); const cpuFill = el('i'); cpuFill.style.width = pct(cpuUsed, n.cpu_total) + '%'; cpuBar.appendChild(cpuFill); card.appendChild(cpuBar);
+    row('memory', `${n.mem_free_mb} / ${n.mem_total_mb} MiB free`);
+    const memBar = el('div', 'bar'); const memFill = el('i'); memFill.style.width = pct(memUsed, n.mem_total_mb) + '%'; memBar.appendChild(memFill); card.appendChild(memBar);
+    row('disk', `${n.disk_free_gb} GiB free (floor ${n.disk_floor_gb})`);
+    row('fabrics', Object.entries(n.fabrics).map(([k, v]) => `${k}=${v}`).join(' ') || '–');
+    row('simulators', n.simulators.join(', '));
+    row('agent', `${n.agent_version} · ${n.os}/${n.arch} · ${n.secs_since = n.seconds_since_heartbeat}s ago`);
+    wrap.appendChild(card);
+  }
+}
+
+function progress(counts) {
+  const total = Object.values(counts).reduce((a, b) => a + b, 0) || 1;
+  const bar = el('div', 'counts');
+  const map = { SUCCEEDED: 'c-ok', RUNNING: 'c-run', LEASING: 'c-run', PENDING: 'c-pend', CACHED: 'c-cache', FAILED: 'c-fail', CANCELLED: 'c-fail' };
+  for (const [k, v] of Object.entries(counts)) {
+    const span = el('span', map[k] || 'c-pend'); span.style.width = pct(v, total) + '%'; span.title = `${k}: ${v}`; bar.appendChild(span);
+  }
+  return bar;
+}
+
+function renderExps(exps) {
+  const body = $('exps'); body.innerHTML = '';
+  if (!exps.length) { const tr = el('tr'); const td = el('td', 'empty', 'no experiments yet'); td.colSpan = 9; tr.appendChild(td); body.appendChild(tr); return; }
+  for (const e of exps) {
+    const tr = el('tr');
+    tr.appendChild(el('td', 'mono', e.exp_id.slice(-10)));
+    tr.appendChild(el('td', null, e.name));
+    tr.appendChild(el('td', null, e.sim_type));
+    tr.appendChild(el('td', 'mono', e.stream_key));
+    tr.appendChild(el('td', 'mono', (e.tree_hash || '').slice(0, 8)));
+    tr.appendChild(el('td', null, e.origin_host || e.created_by_host || '–'));
+    const pc = el('td'); pc.appendChild(progress(e.counts || {})); tr.appendChild(pc);
+    const st = el('td'); st.appendChild(el('span', 'pill', e.status)); tr.appendChild(st);
+    const end = e.finished_at || (Date.now() / 1000);
+    tr.appendChild(el('td', null, fmtDur(end - e.created_at)));
+    tr.onclick = () => openExperiment(e.exp_id);
+    body.appendChild(tr);
+  }
+}
+
+async function refresh() {
+  if (state.paused || !state.token) return;
+  try {
+    $('error').style.display = 'none';
+    const [version, nodes, exps] = await Promise.all([
+      api('/api/v1/cluster/version'), api('/api/v1/cluster/nodes'), api('/api/v1/experiments?limit=50'),
+    ]);
+    $('commit').textContent = 'deployed: ' + (version.deployed_commit || '?').slice(0, 7);
+    $('tileCommit').textContent = (version.deployed_commit || '?').slice(0, 7);
+    $('tileNodes').textContent = `${nodes.filter(n => n.status === 'ONLINE').length}/${nodes.length}`;
+    $('tileActive').textContent = exps.filter(e => !['COMPLETED', 'FAILED', 'CANCELLED'].includes(e.status)).length;
+    $('tileRunning').textContent = exps.reduce((a, e) => a + ((e.counts || {}).RUNNING || 0), 0);
+    $('lastSync').textContent = 'updated ' + new Date().toLocaleTimeString();
+    renderNodes(nodes);
+    renderExps(exps);
+    if (state.expId && $('drawer').classList.contains('open')) await openExperiment(state.expId, true);
+  } catch (err) {
+    $('error').style.display = 'block';
+    $('error').textContent = state.token ? String(err.message || err) : 'enter the cluster bearer token to load data';
+    if (!state.token) $('error').textContent = 'enter the cluster bearer token to load data';
+  }
+}
+
+async function openExperiment(expId, keepLog) {
+  state.expId = expId;
+  try {
+    const exp = await api('/api/v1/experiments/' + expId);
+    $('drawer').classList.add('open');
+    $('drawerTitle').textContent = `${exp.name} · ${exp.status}`;
+    const body = $('drawerBody'); body.innerHTML = '';
+    for (const g of exp.groups) {
+      const box = el('div', 'group');
+      const head = el('div', 'head');
+      head.appendChild(el('span', 'mono', g.group_id.slice(-10)));
+      head.appendChild(el('span', 'pill', g.status));
+      head.appendChild(el('span', 'muted', JSON.stringify(g.params)));
+      if (g.build_hash) head.appendChild(el('span', 'pill', 'build ' + g.build_hash.slice(0, 8)));
+      box.appendChild(head);
+      for (const s of g.slots) {
+        const row = el('div', 'slot');
+        row.appendChild(el('span', 'mono', 'r' + s.rank));
+        row.appendChild(el('span', null, s.node_id || '-'));
+        row.appendChild(el('span', 'mono muted', (s.fabric_ip || '-') + (s.allocated_ports && s.allocated_ports.length ? ':' + s.allocated_ports[0] : '')));
+        row.appendChild(el('span', 'pill', s.status));
+        if (s.exit_code != null) row.appendChild(el('span', 'muted', 'exit ' + s.exit_code));
+        const btn = el('button', null, 'logs');
+        btn.onclick = () => streamLogs(s.slot_id);
+        row.appendChild(btn);
+        box.appendChild(row);
+      }
+      const metrics = g.metrics && g.metrics.slots ? g.metrics.slots : null;
+      if (metrics) {
+        const pre = el('pre', 'mono'); pre.style.margin = '8px 12px'; pre.textContent = JSON.stringify(metrics, null, 1); box.appendChild(pre);
+      }
+      body.appendChild(box);
+    }
+    if (!keepLog) $('logbox').textContent = 'select a slot to stream its log…';
+  } catch (err) {
+    $('error').style.display = 'block';
+    $('error').textContent = String(err.message || err);
+  }
+}
+
+function streamLogs(slotId) {
+  clearInterval(state.logTimer);
+  state.logSlot = slotId; state.logOffset = 0;
+  $('logbox').textContent = '';
+  const poll = async () => {
+    try {
+      const res = await api(`/api/v1/slots/${slotId}/logs?stream=stdout&offset=${state.logOffset}`);
+      if (res.data) { $('logbox').textContent += res.data; $('logbox').scrollTop = $('logbox').scrollHeight; }
+      state.logOffset = res.next_offset;
+      if (['SUCCEEDED', 'FAILED', 'ABORTED', 'CANCELLED'].includes(res.status)) {
+        clearInterval(state.logTimer);
+        $('logbox').textContent += `\n-- ${slotId} ${res.status} --\n`;
+      }
+    } catch (err) {
+      clearInterval(state.logTimer);
+      $('logbox').textContent += `\n[log error] ${err}\n`;
+    }
+  };
+  poll();
+  state.logTimer = setInterval(poll, 1500);
+}
+
+$('closeDrawer').onclick = () => { $('drawer').classList.remove('open'); clearInterval(state.logTimer); state.expId = null; };
+
+refresh();
+state.timer = setInterval(refresh, 3000);
+</script>
+</body>
+</html>

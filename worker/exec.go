@@ -153,6 +153,7 @@ func (a *Agent) handleStart(ctx context.Context, payload StartSlotPayload) {
 		a.mu.Unlock()
 		a.freePorts(payload.LeaseID)
 		close(slot.done)
+		a.gcSlots()
 	}()
 
 	started := time.Now()
@@ -163,6 +164,8 @@ func (a *Agent) handleStart(ctx context.Context, payload StartSlotPayload) {
 	a.mu.Lock()
 	slot.PID = cmd.Process.Pid
 	a.mu.Unlock()
+
+	stopLogs := a.startLogStream(ctx, payload.SlotID, stdoutPath, stderrPath)
 
 	nice := plan.NiceLevel
 	if a.cfg.NiceLevel > nice {
@@ -205,6 +208,7 @@ func (a *Agent) handleStart(ctx context.Context, payload StartSlotPayload) {
 		err = <-waitCh
 	}
 
+	stopLogs()
 	_ = cmd.Process.Release()
 	exitCode := 0
 	if err != nil {
@@ -253,6 +257,9 @@ func (a *Agent) handleStart(ctx context.Context, payload StartSlotPayload) {
 		state = "ABORTED"
 	case exitCode != 0:
 		state = "FAILED"
+	}
+	if state != "SUCCEEDED" {
+		a.markSlotFailed(payload.SlotID)
 	}
 	code := exitCode
 	a.sendEvent(SlotEvent{
