@@ -1,0 +1,16 @@
+# Long-running task used to prove that `nsaas cancel` kills the whole process
+# group on the worker (no orphaned `sleep`/`python3` children, no leaked ports).
+#
+#   nsaas submit examples/cancel_exp.yaml
+name: m1-cancel-60s
+sim_type: mock
+stream_key: dev-seat:main
+build_profile: default
+seed: 7
+defaults:
+  cores: 1
+  mem_mb: 0
+  fail: false
+tasks:
+  - { tag: cancel-me, sleep_sec: 60 }
+  - { tag: cancel-me-too, sleep_sec: 60 }

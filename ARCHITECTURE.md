@@ -19,6 +19,27 @@ Workers are further classified by **`tier`**:
 - **Control Plane Network**: Tailscale mesh (`control_addr`, e.g., `http://node-a:8080`). Used for heartbeats, leases, artifact transfer, and log streaming. Auth via static cluster bearer token (`Authorization: Bearer <token>`).
 - **Data Plane Fabrics**: Named network interfaces reported by each worker (e.g., `fabrics: {"rack-lan": "198.51.100.10", "tailscale": "100.x.y.z"}`). Multi-node `days` Gang jobs require all assigned workers to share the specified `fabric` tag (e.g., `rack-lan` between `node-a` and `node-b`).
 
+#### 1.2.1 Fabric Registry (current physical cluster)
+| Fabric tag | Members | Addresses | Link | Gang-eligible |
+| :--- | :--- | :--- | :--- | :--- |
+| `rack-lan` | `node-a`, `node-b` | `198.51.100.1`, `198.51.100.2` | 100 GbE | **yes** (`gang_size > 1`) |
+| `tailscale` | all nodes | `100.x.y.z` | DERP relay / direct | no (control plane only) |
+
+Enforced rules (see `docs/cluster_probe.md` for the measurements behind them):
+- `node-a` / `node-b` advertise **`rack-lan` + `tailscale`**.
+- `node-c` advertises **only `tailscale`** — it is not L2-adjacent to the eva rack, so it must never be gang-scheduled. A `tier=stable` node with no shared fabric is still filtered out by `required_fabric in fabrics`.
+- **`198.51.100.0/24` is dangling** (`node-a` port B has no linked peer on `node-b`) and MUST NEVER be advertised as a fabric.
+- Fabric tags are the *only* authority for gang placement; `tier` never overrides a missing fabric.
+
+### 1.3 Object Store & Disk Watermarks
+- The authoritative Object Store lives on the Control Plane host (`node-a`) at `~/.local/nsaas/store`, content-addressed by relative path (`snapshots/`, `artifacts/`, `results/`, `logs/`).
+- The Control Plane enforces a **50 GB free-space floor** (`NSAAS_STORE_FLOOR_GB`, default `50`) before accepting any object write; it answers `507 Insufficient Storage` below the floor.
+- Every Worker enforces its own configurable **`disk_floor_gb`** (default `50`, `15` on `node-c`) before accepting a lease, and reports `disk_free_gb` in its heartbeat so the scheduler can filter on it.
+- Because every node in this cluster has a single root filesystem, no component may assume a separate scratch volume.
+
+### 1.4 Build Workspace Locking
+Incremental build workspaces are protected by an **OS-level `flock(2)`** advisory lock taken in the Go Worker (`golang.org/x/sys/unix.Flock`, `LOCK_EX`). The worker MUST NOT shell out to the external `flock(1)` command: it is absent on macOS, while the syscall is portable across Linux and Darwin. The lock file is `<workspace>/.nsaas.lock`; a lock that cannot be acquired within the configured wait budget causes the attempt to fail with a retryable error rather than corrupting the workspace.
+
 ---
 
 ## 2. Core Domain Model: Codebase → Build → Run
@@ -82,6 +103,8 @@ CREATE TABLE nodes (
     mem_reserved_mb INTEGER NOT NULL DEFAULT 0,
     mem_free_mb     INTEGER NOT NULL,     -- reported live
     disk_free_gb    INTEGER NOT NULL,
+    disk_floor_gb   INTEGER NOT NULL DEFAULT 50,  -- reject leases below this
+    nice_level      INTEGER NOT NULL DEFAULT 0,   -- applied to slot processes
     agent_version   TEXT NOT NULL,
     last_heartbeat  REAL NOT NULL
 );
@@ -168,6 +191,18 @@ CREATE TABLE task_slots (
     started_at      REAL,
     finished_at     REAL
 );
+
+-- Command queue delivered to workers (claimed exactly once per poll).
+CREATE TABLE worker_commands (
+    command_id      TEXT PRIMARY KEY,
+    node_id         TEXT NOT NULL,
+    kind            TEXT NOT NULL,        -- RESERVE_LEASE|RELEASE_LEASE|START_SLOT|ABORT_SLOT|RUN_BUILD
+    payload_json    TEXT NOT NULL,
+    status          TEXT NOT NULL,        -- "PENDING"|"DELIVERED"|"DONE"
+    created_at      REAL NOT NULL,
+    delivered_at    REAL
+);
+CREATE INDEX idx_worker_commands_pending ON worker_commands(node_id, status);
 ```
 
 ---
@@ -230,12 +265,15 @@ Scheduling is **Control-Plane driven** (centralized matching + worker command po
 
 ### 5.2 Atomic Lease Reservation (for both `gang_size = 1` and `gang_size > 1`)
 1. Scheduler picks highest-priority `PENDING` `TaskGroup`.
-2. Filters `ONLINE` workers matching: `os`, `sim_type in simulators`, `tier == stable` (if `gang_size > 1`), `required_fabric in fabrics`, and available capacity (`(cpu_free - cpu_reserved) >= cores_per_slot` and `(mem_free_mb - mem_reserved_mb) >= mem_mb_per_slot * 1.15`).
+2. Filters `ONLINE` workers matching: `os`, `sim_type in simulators`, `tier == stable` (if `gang_size > 1`), `required_fabric in fabrics`, `disk_free_gb >= disk_floor_gb`, and available capacity (`(cpu_free - cpu_reserved) >= cores_per_slot` and `(mem_free_mb - mem_reserved_mb) >= mem_mb_per_slot * 1.15`).
+   - Among eligible workers, prefer the one with the **fewest active slots**, breaking ties by the largest remaining headroom fraction (CPU, then memory). This keeps a small-but-idle node in the rotation instead of letting every task pile onto the biggest host.
 3. Transitions `TaskGroup` to `LEASING` and issues `RESERVE_LEASE` commands (with TTL = 30s and `ports_needed`) to the $K$ selected workers.
 4. Each worker locks local CPU/mem budget, binds/probes $P$ free TCP ports on its `required_fabric` IP (or loopback if $K=1$), and responds `LEASE_ACK(lease_id, ports)`.
 5. **All-or-Nothing Commit**:
    - If all $K$ workers `ACK` within timeout: Control Plane builds `ClusterManifest` (`[{rank, node_id, ip, ports}, ...]`), calls `adapter.materialize_slot()` for each rank, transitions `TaskGroup` to `RUNNING`, and sends `START_SLOT(lease_id, build_plan, run_plan)` to all $K$ workers.
    - If any worker rejects or times out: Control Plane sends `RELEASE_LEASE` to all reserved workers and reverts `TaskGroup` to `PENDING`.
+
+**Gang size generality.** The protocol above is written for arbitrary $K \ge 2$: selection produces a $K$-element node list, the commit is all-or-nothing across exactly those $K$ workers, and `ClusterManifest` carries $K$ rank entries. The *current physical cluster* can only satisfy **$K = 2$** (only `node-a` + `node-b` share `rack-lan`); the scheduler and manifest code MUST NOT hardcode 2. Milestone 1 exercises the $K = 1$ path end-to-end and ships the $K \ge 2$ selection/commit logic behind the same interface.
 
 ### 5.3 Linked Fate & Fault Recovery
 - If any `TaskSlot` in a `TaskGroup` exits non-zero, or its hosting worker goes `OFFLINE`:

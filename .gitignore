@@ -58,3 +58,6 @@ nsaas-data/
 scratch/
 .local/
 .tmp/
+
+# Go build artifacts inside the module dir
+/worker/worker

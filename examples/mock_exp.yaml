@@ -1,0 +1,35 @@
+# Milestone 1 acceptance experiment: 20 mock tasks across the physical cluster.
+#
+# 18 succeed (sleep 1..3s), 2 fail on purpose so failure propagation and log
+# retrieval can be verified end to end.
+#
+#   nsaas submit examples/mock_exp.yaml
+name: m1-acceptance-20
+sim_type: mock
+stream_key: dev-seat:main
+build_profile: default
+seed: 42
+defaults:
+  cores: 1
+  mem_mb: 0
+tasks:
+  - { tag: t01, sleep_sec: 1, fail: false }
+  - { tag: t02, sleep_sec: 1, fail: false }
+  - { tag: t03, sleep_sec: 1, fail: false }
+  - { tag: t04, sleep_sec: 1, fail: false }
+  - { tag: t05, sleep_sec: 2, fail: false }
+  - { tag: t06, sleep_sec: 2, fail: false }
+  - { tag: t07, sleep_sec: 2, fail: false }
+  - { tag: t08, sleep_sec: 2, fail: false }
+  - { tag: t09, sleep_sec: 2, fail: false }
+  - { tag: t10, sleep_sec: 2, fail: false }
+  - { tag: t11, sleep_sec: 3, fail: false }
+  - { tag: t12, sleep_sec: 3, fail: false }
+  - { tag: t13, sleep_sec: 3, fail: false }
+  - { tag: t14, sleep_sec: 3, fail: false }
+  - { tag: t15, sleep_sec: 3, fail: false }
+  - { tag: t16, sleep_sec: 3, fail: false }
+  - { tag: t17, sleep_sec: 1, fail: false }
+  - { tag: t18, sleep_sec: 2, fail: false }
+  - { tag: t19, sleep_sec: 1, fail: true }
+  - { tag: t20, sleep_sec: 2, fail: true }

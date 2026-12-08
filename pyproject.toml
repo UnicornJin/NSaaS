@@ -1,14 +1,11 @@
 [project]
 name = "nsaas"
-version = "0.0.1"
+version = "0.1.0"
 description = "NSaaS — Network Simulator as a Service: distributed build & execution platform"
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "Proprietary" }
-authors = [{ name = "NSaaS" }]
 
-# Core runtime dependencies shared by control_plane/ and cli/.
-# Simulator-specific dependencies belong in the adapters, never here.
 dependencies = [
     "fastapi>=0.115",
     "uvicorn[standard]>=0.32",
@@ -17,7 +14,11 @@ dependencies = [
     "httpx>=0.27",
     "zstandard>=0.23",
     "pyyaml>=6.0",
+    "rich>=13.9",
 ]
+
+[project.scripts]
+nsaas = "cli.main:app"
 
 [dependency-groups]
 dev = [
@@ -27,11 +28,12 @@ dev = [
     "mypy>=1.13",
 ]
 
-# Monorepo of mixed languages: the Python sources are not a distributable
-# package yet. `package = false` keeps `uv sync` dependency-only, so the
-# control_plane/adapters/cli layout can be finalised in Milestone 1.
-[tool.uv]
-package = false
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["control_plane", "adapters", "cli"]
 
 [tool.pytest.ini_options]
 minversion = "8.0"
@@ -42,14 +44,20 @@ testpaths = ["tests"]
 [tool.ruff]
 target-version = "py311"
 line-length = 100
-src = ["control_plane", "adapters", "cli"]
+src = ["control_plane", "adapters", "cli", "tests"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "ASYNC", "RUF"]
 ignore = ["E501"]
 
+[tool.ruff.lint.per-file-ignores]
+# Typer's API requires calls in argument defaults.
+"cli/main.py" = ["B008"]
+# Object upload streams to disk on purpose; the handler is IO-bound per request.
+"control_plane/api/objects.py" = ["ASYNC240"]
+
 [tool.mypy]
-python_version = "3.11"
+python_version = "3.12"
 strict = true
 warn_unused_ignores = true
 disallow_untyped_defs = true
