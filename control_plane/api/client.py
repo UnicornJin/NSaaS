@@ -372,6 +372,7 @@ def download_experiment(exp_id: str, request: Request) -> Response:
                 "group_id": group["group_id"],
                 "run_hash": gd["run_hash"],
                 "params": gd["params"],
+                "seed": gd["seed"],
                 "status": gd_status,
                 "cached_from_id": group["cached_from_id"],
                 "retry_count": gd["retry_count"],
