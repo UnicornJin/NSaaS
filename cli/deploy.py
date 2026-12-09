@@ -53,6 +53,17 @@ def dirty_paths(root: Path) -> list[str]:
     return [line for line in out.splitlines() if line.strip()]
 
 
+def has_commit(commit: str, root: Path) -> bool:
+    try:
+        out = subprocess.run(
+            ["git", "cat-file", "-e", f"{commit}^{{commit}}"],
+            cwd=str(root), capture_output=True, text=True, timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return out.returncode == 0
+
+
 def guard(
     *,
     deployed_commit: str,
@@ -66,6 +77,16 @@ def guard(
     if deployed_commit and deployed_commit not in {"unknown", "none"} and deployed_commit != head:
         if not is_ancestor(deployed_commit, head, root):
             if not force:
+                if not has_commit(deployed_commit, root):
+                    # The deployed commit is not even in this clone: definitely stale.
+                    reason = (
+                        f"local HEAD {short(head)} is BEHIND deployed "
+                        f"{short(deployed_commit)} (commit not fetched yet)"
+                    )
+                    raise DeployError(
+                        f"refusing to deploy: {reason}.\n"
+                        "Run `git pull origin main` first, or re-run with --force."
+                    )
                 behind = is_ancestor(head, deployed_commit, root)
                 reason = (
                     f"local HEAD {short(head)} is BEHIND deployed {short(deployed_commit)}"

@@ -271,3 +271,16 @@ def test_control_unit_keeps_the_restart_window_short() -> None:
     assert "Restart=always" in unit
     assert "/home/dev/nsaas/.venv" not in unit  # $HOME expands remotely
     assert "ExecStart=$HOME/nsaas/.venv/bin/python" in unit
+
+
+def test_guard_says_behind_when_deployed_commit_is_unfetched(git_repo: Path) -> None:
+    import cli.deploy as deploy_mod
+
+    head = insight.git_head(git_repo)
+    assert not deploy_mod.has_commit("0" * 40, git_repo)
+    with pytest.raises(deploy_mod.DeployError) as excinfo:
+        deploy_mod.guard(
+            deployed_commit="0" * 40, head=head, root=git_repo, force=False, allow_dirty=False
+        )
+    assert "BEHIND" in str(excinfo.value)
+    assert "git pull" in str(excinfo.value)
