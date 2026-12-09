@@ -221,9 +221,9 @@ def drain(host: str, node_id: str, timeout: float) -> int:
 
 
 WORKER_CONFIG_PATCH = r"""
-import json, pathlib, re, sys
+import json, pathlib, re
 
-updates = json.loads(sys.argv[1])
+updates = json.loads(r'''__UPDATES__''')
 path = pathlib.Path.home() / ".config" / "nsaas" / "worker.yaml"
 if path.is_file():
     text = path.read_text()
@@ -256,8 +256,9 @@ def ensure_worker_config(host: str, node: dict[str, Any]) -> None:
         "build_timeout_sec": "3600",
     }
     result = subprocess.run(
-        ["ssh", host, "python3", "-", json.dumps(updates)],
-        input=WORKER_CONFIG_PATCH, capture_output=True, text=True, timeout=60,
+        ["ssh", host, "python3", "-"],
+        input=WORKER_CONFIG_PATCH.replace("__UPDATES__", json.dumps(updates)),
+        capture_output=True, text=True, timeout=60,
     )
     if result.returncode != 0:
         raise DeployError(f"worker config patch failed on {host}:\n{result.stderr.strip()}")
@@ -299,6 +300,33 @@ def rolling_update(
     agent_version: str,
     log: Any,
 ) -> None:
+    paused: list[str] = []
+    try:
+        _rolling_update_inner(
+            base_url=base_url, token=token, nodes=nodes, binaries=binaries,
+            drain_timeout=drain_timeout, agent_version=agent_version, log=log, paused=paused,
+        )
+    finally:
+        # Never leave a node stuck in PAUSED because a later step failed.
+        for node_id in paused:
+            try:
+                set_state(base_url, token, node_id, "ONLINE")
+                log(f"{node_id}: RESUME (rollback after failure)")
+            except Exception:
+                pass
+
+
+def _rolling_update_inner(
+    *,
+    base_url: str,
+    token: str,
+    nodes: list[dict[str, Any]],
+    binaries: dict[str, Path],
+    drain_timeout: float,
+    agent_version: str,
+    log: Any,
+    paused: list[str],
+) -> None:
     for node in nodes:
         node_id = node["node_id"]
         os_name = node["os"]
@@ -312,6 +340,7 @@ def rolling_update(
 
         log(f"{node_id}: PAUSE (stop accepting leases)")
         set_state(base_url, token, node_id, "PAUSED")
+        paused.append(node_id)
         remaining = drain(node_id, node_id, drain_timeout)
         if remaining:
             log(f"{node_id}: drain timeout with {remaining} slot(s) still running; continuing")
@@ -325,4 +354,6 @@ def rolling_update(
         log(f"{node_id}: ONLINE (agent {node_after['agent_version']})")
 
         set_state(base_url, token, node_id, "ONLINE")
+        if node_id in paused:
+            paused.remove(node_id)
         log(f"{node_id}: RESUME")
