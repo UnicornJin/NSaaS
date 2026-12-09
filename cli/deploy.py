@@ -160,9 +160,33 @@ def sync_sources(root: Path, control_host: str, remote_dir: str) -> None:
     )
 
 
+# The unit is written on every deploy so every seat (including Go-less ones)
+# converges on the same flags. `--timeout-graceful-shutdown` keeps the restart
+# window small: worker long-polls (`?wait=20`) would otherwise hold the old
+# process open long enough for its scheduler to reap every node as OFFLINE.
+CONTROL_UNIT = """[Unit]
+Description=NSaaS Control Plane
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=$HOME/{remote_dir}
+EnvironmentFile=$HOME/.config/nsaas/control.env
+ExecStart=$HOME/{remote_dir}/.venv/bin/python -m uvicorn control_plane.app:create_app \
+    --factory --host 0.0.0.0 --port {port} --timeout-graceful-shutdown 5
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target
+"""
+
+
 def update_control_plane(
-    control_host: str, remote_dir: str, commit: str, token: str, timeout: float = 900.0
+    control_host: str, remote_dir: str, commit: str, token: str,
+    timeout: float = 900.0, port: int = 8080,
 ) -> str:
+    unit = CONTROL_UNIT.format(remote_dir=remote_dir, port=port)
     script = f"""set -euo pipefail
 export PATH="$HOME/.local/bin:$PATH"
 cd "$HOME/{remote_dir}"
@@ -176,6 +200,11 @@ NSAAS_TOKEN={token}
 NSAAS_DEPLOYED_COMMIT={commit}
 ENV
 chmod 600 "$HOME/.config/nsaas/control.env"
+mkdir -p "$HOME/.config/systemd/user"
+cat > "$HOME/.config/systemd/user/nsaas-control.service" <<UNIT
+{unit}
+UNIT
+systemctl --user daemon-reload
 systemctl --user restart nsaas-control.service
 """
     result = subprocess.run(

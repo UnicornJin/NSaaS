@@ -260,3 +260,14 @@ def test_resolve_worker_config_prefers_canonical_then_legacy(tmp_path: Path) -> 
     canonical.parent.mkdir(parents=True)
     canonical.write_text("node_id: n\n")
     assert insight.resolve_worker_config(canonical, legacy) == canonical
+
+
+def test_control_unit_keeps_the_restart_window_short() -> None:
+    """Long worker long-polls must not keep the old CP alive past the grace."""
+    import cli.deploy as deploy_mod
+
+    unit = deploy_mod.CONTROL_UNIT.format(remote_dir="nsaas", port=8080)
+    assert "--timeout-graceful-shutdown 5" in unit
+    assert "Restart=always" in unit
+    assert "/home/dev/nsaas/.venv" not in unit  # $HOME expands remotely
+    assert "ExecStart=$HOME/nsaas/.venv/bin/python" in unit
