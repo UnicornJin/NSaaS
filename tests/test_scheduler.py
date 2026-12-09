@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from control_plane.config import Settings
 from control_plane.db import Database
 from control_plane.models import HeartbeatRequest, LeaseAck, SlotEvent
 from control_plane.service import ClusterService
+from control_plane.store import ObjectStore
 from tests.conftest import (
     FakeClock,
     commands_of,
@@ -319,3 +321,32 @@ def test_startup_reconcile_clears_phantom_reservations(db: Database, clock) -> N
     node = db.node_dict(db.get_node("node-a"))
     assert node["cpu_reserved"] == 0
     assert node["mem_reserved_mb"] == 0
+
+
+def test_startup_grace_does_not_reap_nodes_before_first_heartbeat(
+    db: Database, store: ObjectStore, settings: Settings, clock: FakeClock
+) -> None:
+    """A CP restart must not read pre-restart heartbeats as a node outage."""
+    first = ClusterService(db, store, settings, clock)
+    first.register(node_register())
+    _, group_id = create_experiment(db, clock)
+    first.tick()
+    reserve = commands_of(db, "RESERVE_LEASE")[0]
+    first.lease_ack("node-a", LeaseAck(lease_id=reserve["lease_id"], accepted=True))
+    slot_id = commands_of(db, "START_SLOT")[0]["slot_id"]
+    first.slot_event("node-a", SlotEvent(slot_id=slot_id, state="RUNNING"))
+
+    # restart the service later than the heartbeat timeout: the freshly booted
+    # process must first give workers a chance to heartbeat again
+    clock.advance(settings.heartbeat_timeout + 5)
+    restarted = ClusterService(db, store, settings, clock)
+    restarted.tick()
+    assert db.node_dict(db.get_node("node-a"))["status"] == "ONLINE"
+    assert db.get_group(group_id)["status"] == "RUNNING"
+    assert commands_of(db, "ABORT_SLOT") == []
+
+    # a node that stays silent past the grace window is still reaped
+    clock.advance(settings.heartbeat_timeout + 1)
+    restarted.tick()
+    assert db.node_dict(db.get_node("node-a"))["status"] == "OFFLINE"
+    assert db.get_group(group_id)["status"] == "PENDING"

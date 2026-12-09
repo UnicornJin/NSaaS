@@ -62,6 +62,10 @@ class ClusterService:
         self.store = store
         self.settings = settings
         self.clock = clock
+        # Right after a restart the workers have not had a chance to heartbeat
+        # yet; reaping immediately would mark every healthy node OFFLINE and
+        # requeue all running experiments (observed during CP-only deploys).
+        self._started_at = clock()
 
     # =====================================================================
     # scheduling loop
@@ -119,6 +123,8 @@ class ClusterService:
         logger.info("node %s -> %s", node_id, state)
 
     def _reap_offline(self, now: float) -> None:
+        if now - self._started_at < self.settings.heartbeat_timeout:
+            return  # startup grace: let every worker heartbeat at least once
         cutoff = now - self.settings.heartbeat_timeout
         for node_id in self.db.stale_nodes(cutoff):
             self.db.set_node_status(node_id, "OFFLINE")
