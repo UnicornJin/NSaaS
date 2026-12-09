@@ -182,7 +182,7 @@ def test_gang_requires_stable_tier_and_shared_fabric(
 
 def test_gang_generic_over_k(service: ClusterService, db: Database, clock: FakeClock) -> None:
     for i in range(3):
-        service.register(node_register(f"n{i}", fabrics={"rack-lan": f"10.0.0.{i + 1}"}))
+        service.register(node_register(f"n{i}", fabrics={"rack-lan": f"198.51.100.{i + 1}"}))
     _, group_id = create_experiment(db, clock, name="k3", gang_size=3, fabric="rack-lan")
     service.tick()
     assert db.get_group(group_id)["status"] == "LEASING"

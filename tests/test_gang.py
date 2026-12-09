@@ -379,7 +379,7 @@ def test_start_group_is_idempotent_under_racing_acks(
 ) -> None:
     """K>=2 acks (and the scheduler tick) must start each rank exactly once."""
     for i in range(2):
-        service.register(node_register(f"n{i}", fabrics={"rack-lan": f"10.0.0.{i + 1}"}))
+        service.register(node_register(f"n{i}", fabrics={"rack-lan": f"198.51.100.{i + 1}"}))
     exp_id, group_id = create_experiment(db, clock, name="race", gang_size=2, fabric="rack-lan")
     service.tick()
     reserves = commands_of(db, "RESERVE_LEASE")
