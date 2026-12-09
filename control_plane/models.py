@@ -38,6 +38,9 @@ class BuildPlan(BaseModel):
     # Builder resource declaration (replaces the old scheduler constants).
     build_cores: int = 4
     build_mem_mb: int = 2048
+    # sha256 over the canonical build inputs; forces a rebuild when only
+    # exp.yaml's build.* changed while the source tree stayed identical.
+    build_fingerprint: str = ""
 
 
 class RunPlan(BaseModel):
@@ -46,6 +49,8 @@ class RunPlan(BaseModel):
     # Optional shell snippets executed in {SLOT_DIR} around argv.
     setup_cmd: str | None = None
     teardown_cmd: str | None = None
+    setup_timeout_sec: int = 300
+    teardown_timeout_sec: int = 120
     env: dict[str, str] = Field(default_factory=dict)
     files_to_write: dict[str, str] = Field(default_factory=dict)
     collect_globs: list[str] = Field(default_factory=lambda: ["*.json", "*.csv", "stdout.log", "stderr.log"])

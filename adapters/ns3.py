@@ -148,6 +148,8 @@ class NS3Adapter:
             cwd=str(params.get("run_cwd") or "{SLOT_DIR}"),
             setup_cmd=params.get("run_setup_cmd") or None,
             teardown_cmd=params.get("run_teardown_cmd") or None,
+            setup_timeout_sec=int(params.get("run_setup_timeout_sec") or 300),
+            teardown_timeout_sec=int(params.get("run_teardown_timeout_sec") or 120),
             env=env,
             files_to_write=files,
             collect_globs=["metrics.json", "results.json", "*.csv", "*.txt", "stdout.log", "stderr.log"],

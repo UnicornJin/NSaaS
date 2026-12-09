@@ -22,6 +22,7 @@ from typing import Any
 import typer
 import zstandard
 from adapters.registry import UnknownSimulator, get_adapter
+from control_plane.models import FingerprintSpec
 from control_plane.snapshot import (
     MAX_SNAPSHOT_BYTES,
     compute_repo_id,
@@ -125,9 +126,15 @@ def submit_cmd(
         except UnknownSimulator as exc:
             _fail(exc)
             return
+        fingerprint = adapter.fingerprint_rules()
+        if parsed.fingerprint_exclude:
+            fingerprint = FingerprintSpec(
+                include=list(fingerprint.include),
+                exclude=[*fingerprint.exclude, *parsed.fingerprint_exclude],
+            )
         try:
             with console.status(f"fingerprinting {root} ..."):
-                tree_hash, snapshot_files = compute_tree_hash(root, adapter.fingerprint_rules())
+                tree_hash, snapshot_files = compute_tree_hash(root, fingerprint)
         except OSError as exc:
             _fail(exc)
             return
@@ -601,6 +608,9 @@ def cluster_deploy_cmd(
     remote_dir: str = typer.Option("nsaas", "--remote-dir"),
     dry_run: bool = typer.Option(False, "--dry-run", help="run the guards and print the plan"),
     repo_root: Path = typer.Option(None, "--repo-root", help="git worktree to deploy (default: this checkout)"),
+    reset_worker_config: bool = typer.Option(
+        False, "--reset-worker-config", help="overwrite worker.yaml policy keys (default: only add missing ones)"
+    ),
 ) -> None:
     """Guarded rolling deployment of the control plane and all workers."""
     from cli import deploy as dep
@@ -664,6 +674,7 @@ def cluster_deploy_cmd(
                 drain_timeout=drain_timeout,
                 agent_version=dep.WORKER_VERSION,
                 log=lambda msg: console.print(f"  {msg}"),
+                reset_worker_config=reset_worker_config,
             )
             version = api.version()
             nodes_after = api.nodes()

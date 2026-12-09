@@ -9,6 +9,8 @@ makes the state machine directly unit-testable.
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import logging
 import shlex
 import tempfile
@@ -418,6 +420,10 @@ class ClusterService:
         preserve = params.get("preserve_paths")
         if preserve:
             build_plan.preserve_paths = [str(p) for p in preserve]
+        if params.get("build_cores"):
+            build_plan.build_cores = max(1, int(params["build_cores"]))
+        if params.get("build_mem_mb"):
+            build_plan.build_mem_mb = max(64, int(params["build_mem_mb"]))
         if configure or build or pre:
             parts = ["set -eu"]
             if pre:
@@ -458,7 +464,24 @@ class ClusterService:
         plan = adapter.make_build_plan(
             snapshot, experiment["build_profile"], int(group["cores_per_slot"])
         )
-        return self._apply_build_overrides(plan, _unjson(group["params_json"], {}))
+        plan = self._apply_build_overrides(plan, _unjson(group["params_json"], {}))
+        plan.build_fingerprint = self._build_fingerprint(plan)
+        return plan
+
+    @staticmethod
+    def _build_fingerprint(plan: Any) -> str:
+        """Stable hash of everything that changes *how* a tree is compiled."""
+        material = json.dumps(
+            {
+                "compile_cmd": list(plan.compile_cmd),
+                "env": dict(plan.env),
+                "preserve_paths": list(plan.preserve_paths),
+                "build_cores": int(plan.build_cores),
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        return hashlib.sha256(material.encode("utf-8")).hexdigest()
 
     def _snapshot_repo_id(self, tree_hash: str, fallback: str) -> str:
         row = self.db.query_one("SELECT repo_id FROM snapshots WHERE tree_hash=?", (tree_hash,))
@@ -544,9 +567,17 @@ class ClusterService:
     # =====================================================================
     # builder_distribute: single-flight artifact builds
     # =====================================================================
-    def artifact_build_hash(self, tree_hash: str, sim_type: str, build_profile: str, env_sig: str) -> str:
-        material = f"{tree_hash}{sim_type}{build_profile}{env_sig}"
-        return __import__("hashlib").sha256(material.encode("utf-8")).hexdigest()
+    def artifact_build_hash(
+        self,
+        tree_hash: str,
+        sim_type: str,
+        build_profile: str,
+        env_sig: str,
+        build_fingerprint: str = "",
+    ) -> str:
+        """Artifact identity: same source **and** same build recipe."""
+        material = f"{tree_hash}{sim_type}{build_profile}{env_sig}{build_fingerprint}"
+        return hashlib.sha256(material.encode("utf-8")).hexdigest()
 
     def _ensure_artifact(
         self,
@@ -566,7 +597,11 @@ class ClusterService:
         if not env_sig:
             return None, None, True
         build_hash = self.artifact_build_hash(
-            experiment["tree_hash"], experiment["sim_type"], experiment["build_profile"], env_sig
+            experiment["tree_hash"],
+            experiment["sim_type"],
+            experiment["build_profile"],
+            env_sig,
+            str(getattr(build_plan, "build_fingerprint", "") or ""),
         )
         row = self.db.get_artifact(build_hash)
         if row is not None:

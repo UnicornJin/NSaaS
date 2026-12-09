@@ -220,27 +220,42 @@ def drain(host: str, node_id: str, timeout: float) -> int:
     return remaining
 
 
-WORKER_CONFIG_PATCH = r"""
-import json, pathlib, re
+# Merge helper shared by the remote patch script and the unit tests.
+MERGE_CONFIG_SRC = r"""
+import re
 
-updates = json.loads(r'''__UPDATES__''')
-path = pathlib.Path.home() / ".config" / "nsaas" / "worker.yaml"
-if path.is_file():
-    text = path.read_text()
+
+def merge_config(text, updates, force=False):
+    # Set-if-missing by default; force rewrites existing keys too.
     for key, value in updates.items():
-        pattern = rf"^{re.escape(key)}:.*$"
+        pattern = rf"^\s*{re.escape(key)}:.*$"
         if re.search(pattern, text, re.MULTILINE):
-            text = re.sub(pattern, f"{key}: {value}", text, flags=re.MULTILINE)
+            if force:
+                text = re.sub(pattern, f"{key}: {value}", text, flags=re.MULTILINE)
         else:
             if not text.endswith("\n"):
                 text += "\n"
             text += f"{key}: {value}\n"
-    path.write_text(text)
-    print("patched", path)
+    return text
 """
 
+WORKER_CONFIG_PATCH = (
+    MERGE_CONFIG_SRC
+    + r"""
+import json, pathlib
 
-def ensure_worker_config(host: str, node: dict[str, Any]) -> None:
+payload = json.loads(r'''__UPDATES__''')
+path = pathlib.Path.home() / ".config" / "nsaas" / "worker.yaml"
+if path.is_file():
+    text = path.read_text()
+    text = merge_config(text, payload["updates"], force=bool(payload.get("force")))
+    path.write_text(text)
+    print("patched", path, "force=" + str(bool(payload.get("force"))))
+"""
+)
+
+
+def ensure_worker_config(host: str, node: dict[str, Any], force: bool = False) -> None:
     """Merge the current GC/LRU knobs into the node's worker.yaml.
 
     Small-disk nodes (node-c, 38 GiB) keep fewer workspaces and artifacts; the
@@ -257,7 +272,9 @@ def ensure_worker_config(host: str, node: dict[str, Any]) -> None:
     }
     result = subprocess.run(
         ["ssh", host, "python3", "-"],
-        input=WORKER_CONFIG_PATCH.replace("__UPDATES__", json.dumps(updates)),
+        input=WORKER_CONFIG_PATCH.replace(
+            "__UPDATES__", json.dumps({"updates": updates, "force": force})
+        ),
         capture_output=True, text=True, timeout=60,
     )
     if result.returncode != 0:
@@ -299,12 +316,14 @@ def rolling_update(
     drain_timeout: float,
     agent_version: str,
     log: Any,
+    reset_worker_config: bool = False,
 ) -> None:
     paused: list[str] = []
     try:
         _rolling_update_inner(
             base_url=base_url, token=token, nodes=nodes, binaries=binaries,
             drain_timeout=drain_timeout, agent_version=agent_version, log=log, paused=paused,
+            reset_worker_config=reset_worker_config,
         )
     finally:
         # Never leave a node stuck in PAUSED because a later step failed.
@@ -326,6 +345,7 @@ def _rolling_update_inner(
     agent_version: str,
     log: Any,
     paused: list[str],
+    reset_worker_config: bool = False,
 ) -> None:
     for node in nodes:
         node_id = node["node_id"]
@@ -348,7 +368,7 @@ def _rolling_update_inner(
             log(f"{node_id}: drained")
 
         log(f"{node_id}: pushing {binary.name} and restarting")
-        ensure_worker_config(node_id, node)
+        ensure_worker_config(node_id, node, force=reset_worker_config)
         restart_worker(node_id, binary, os_name)
         node_after = wait_online(base_url, token, node_id, agent_version)
         log(f"{node_id}: ONLINE (agent {node_after['agent_version']})")

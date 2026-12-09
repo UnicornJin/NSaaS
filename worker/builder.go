@@ -22,22 +22,24 @@ import (
 // BuildPlan mirrors control_plane.models.BuildPlan. An empty CompileCmd means
 // "no build step" (e.g. the mock adapter) and the worker skips BUILDING.
 type BuildPlan struct {
-	Strategy      string            `json:"strategy"`
-	RepoID        string            `json:"repo_id"`
-	TreeHash      string            `json:"tree_hash"`
-	StreamKey     string            `json:"stream_key"`
-	BuildProfile  string            `json:"build_profile"`
-	CompileCmd    []string          `json:"compile_cmd"`
-	BuildCores    int               `json:"build_cores"`
-	Env           map[string]string `json:"env"`
-	PreservePaths []string          `json:"preserve_paths"`
-	ArtifactGlobs []string          `json:"artifact_globs"`
-	BuildMemMB    int               `json:"build_mem_mb"`
+	Strategy         string            `json:"strategy"`
+	RepoID           string            `json:"repo_id"`
+	TreeHash         string            `json:"tree_hash"`
+	StreamKey        string            `json:"stream_key"`
+	BuildProfile     string            `json:"build_profile"`
+	CompileCmd       []string          `json:"compile_cmd"`
+	BuildCores       int               `json:"build_cores"`
+	BuildFingerprint string            `json:"build_fingerprint"`
+	Env              map[string]string `json:"env"`
+	PreservePaths    []string          `json:"preserve_paths"`
+	ArtifactGlobs    []string          `json:"artifact_globs"`
+	BuildMemMB       int               `json:"build_mem_mb"`
 }
 
 type buildMarker struct {
-	TreeHash string `json:"tree_hash"`
-	BuiltAt  string `json:"built_at"`
+	TreeHash         string `json:"tree_hash"`
+	BuildFingerprint string `json:"build_fingerprint"`
+	BuiltAt          string `json:"built_at"`
 }
 
 // SyncStats reports what an incremental workspace sync actually touched.
@@ -110,9 +112,14 @@ func (a *Agent) prepareWorkspace(
 	}
 	defer func() { _ = lock.Release() }()
 
-	// Fast path: another slot on this node already built this exact tree.
-	if marker, ok := readMarker(ws); ok && marker.TreeHash == plan.TreeHash {
-		log.Printf("build: reusing workspace %s for tree %s", ws, shortHash(plan.TreeHash))
+	// Fast path: another slot on this node already built this exact tree with
+	// this exact build recipe. A changed compile_cmd / build_cores must rebuild
+	// even when the source tree (tree_hash) is unchanged.
+	if marker, ok := readMarker(ws); ok &&
+		marker.TreeHash == plan.TreeHash &&
+		marker.BuildFingerprint == plan.BuildFingerprint {
+		log.Printf("build: reusing workspace %s for tree %s (build %s)",
+			ws, shortHash(plan.TreeHash), shortHash(plan.BuildFingerprint))
 		touchLastUsed(ws)
 		return ws, nil
 	}
@@ -145,7 +152,7 @@ func (a *Agent) prepareWorkspace(
 	if err := a.runCompile(ctx, slotID, ws, plan); err != nil {
 		return ws, err
 	}
-	if err := writeMarker(ws, plan.TreeHash); err != nil {
+	if err := writeMarker(ws, plan.TreeHash, plan.BuildFingerprint); err != nil {
 		log.Printf("build: cannot write marker: %v", err)
 	}
 	touchLastUsed(ws)
@@ -509,12 +516,16 @@ func readMarker(ws string) (buildMarker, bool) {
 	return marker, true
 }
 
-func writeMarker(ws, treeHash string) error {
+func writeMarker(ws, treeHash, buildFingerprint string) error {
 	dir := filepath.Join(ws, ".nsaas")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	payload, _ := json.Marshal(buildMarker{TreeHash: treeHash, BuiltAt: time.Now().UTC().Format(time.RFC3339)})
+	payload, _ := json.Marshal(buildMarker{
+		TreeHash:         treeHash,
+		BuildFingerprint: buildFingerprint,
+		BuiltAt:          time.Now().UTC().Format(time.RFC3339),
+	})
 	tmp := markerPath(ws) + ".tmp"
 	if err := os.WriteFile(tmp, payload, 0o644); err != nil {
 		return err

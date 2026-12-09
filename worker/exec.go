@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"log"
@@ -85,18 +86,42 @@ func (a *Agent) handleStart(ctx context.Context, payload StartSlotPayload) {
 		return
 	}
 
+	// Register the slot *before* any project hook: ABORT_SLOT must be able to
+	// interrupt a hung setup_cmd, and capacity accounting has to include it.
+	lease := a.takeLease(payload.LeaseID)
+	slot := &runningSlot{
+		SlotID:  payload.SlotID,
+		LeaseID: payload.LeaseID,
+		Cores:   lease.Cores,
+		MemMB:   lease.MemMB,
+		abort:   make(chan string, 1),
+		done:    make(chan struct{}),
+	}
+	a.mu.Lock()
+	a.running[payload.SlotID] = slot
+	a.mu.Unlock()
+	defer func() {
+		a.mu.Lock()
+		if a.running[payload.SlotID] == slot {
+			delete(a.running, payload.SlotID)
+		}
+		a.mu.Unlock()
+		a.freePorts(payload.LeaseID)
+		close(slot.done)
+		a.gcSlots()
+	}()
+
 	if plan.SetupCmd != "" {
 		script := substitute(plan.SetupCmd, slotDir, workspace, artifactDir)
-		setup := exec.Command("/bin/sh", "-c", script) //nolint:gosec
-		setup.Dir = slotDir
-		setup.Env = append(os.Environ(),
+		env := append(os.Environ(),
 			"NSAAS_SLOT_DIR="+slotDir,
 			"NSAAS_WORKSPACE="+workspace,
 			"NSAAS_ARTIFACT_DIR="+artifactDir,
 		)
-		setup.SysProcAttr = sysProcAttr()
-		if out, err := setup.CombinedOutput(); err != nil {
-			a.failSlot(payload.SlotID, "setup failed: "+err.Error()+"\n"+string(out))
+		if err := a.runHook(ctx, "setup", script, slotDir, env,
+			hookTimeout(plan.SetupTimeoutSec, 300), slot.abort); err != nil {
+			a.markSlotFailed(payload.SlotID)
+			a.failSlot(payload.SlotID, err.Error())
 			return
 		}
 	}
@@ -148,29 +173,6 @@ func (a *Agent) handleStart(ctx context.Context, payload StartSlotPayload) {
 	// Process-group isolation invariant (plus Pdeathsig on Linux) so a
 	// cancel/timeout, or the worker dying, can never leak children.
 	cmd.SysProcAttr = sysProcAttr()
-
-	lease := a.takeLease(payload.LeaseID)
-	slot := &runningSlot{
-		SlotID:  payload.SlotID,
-		LeaseID: payload.LeaseID,
-		Cores:   lease.Cores,
-		MemMB:   lease.MemMB,
-		abort:   make(chan string, 1),
-		done:    make(chan struct{}),
-	}
-	a.mu.Lock()
-	a.running[payload.SlotID] = slot
-	a.mu.Unlock()
-	defer func() {
-		a.mu.Lock()
-		if a.running[payload.SlotID] == slot {
-			delete(a.running, payload.SlotID)
-		}
-		a.mu.Unlock()
-		a.freePorts(payload.LeaseID)
-		close(slot.done)
-		a.gcSlots()
-	}()
 
 	started := time.Now()
 	if err := cmd.Start(); err != nil {
@@ -239,21 +241,19 @@ func (a *Agent) handleStart(ctx context.Context, payload StartSlotPayload) {
 	}
 	log.Printf("slot %s finished exit=%d aborted=%v duration=%s", payload.SlotID, exitCode, aborted, time.Since(started).Round(time.Millisecond))
 
-	// Project-declared post-processing (e.g. summarise a simulator report into
-	// metrics.json). Runs before logs/results are uploaded.
+	// Project-declared post-processing runs after the process exits — including
+	// aborted/timeouts — and is bounded by its own hard timeout (120s default).
 	if plan.TeardownCmd != "" {
 		script := substitute(plan.TeardownCmd, slotDir, workspace, artifactDir)
-		td := exec.Command("/bin/sh", "-c", script) //nolint:gosec
-		td.Dir = slotDir
-		td.Env = append(os.Environ(),
+		env := append(os.Environ(),
 			"NSAAS_SLOT_DIR="+slotDir,
 			"NSAAS_WORKSPACE="+workspace,
 			"NSAAS_ARTIFACT_DIR="+artifactDir,
 			fmt.Sprintf("NSAAS_EXIT_CODE=%d", exitCode),
 		)
-		td.SysProcAttr = sysProcAttr()
-		if out, err := td.CombinedOutput(); err != nil {
-			log.Printf("slot %s: teardown failed: %v\n%s", payload.SlotID, err, lastLines(string(out), 20))
+		if err := a.runHook(context.Background(), "teardown", script, slotDir, env,
+			hookTimeout(plan.TeardownTimeoutSec, 120), nil); err != nil {
+			log.Printf("slot %s: %v", payload.SlotID, err)
 		}
 	}
 
@@ -446,4 +446,64 @@ func lastLines(text string, lines int) string {
 		parts = parts[len(parts)-lines:]
 	}
 	return strings.Join(parts, "\n")
+}
+
+// hookTimeout converts a per-hook budget into a duration with a default.
+func hookTimeout(seconds, fallback int) time.Duration {
+	if seconds <= 0 {
+		seconds = fallback
+	}
+	return time.Duration(seconds) * time.Second
+}
+
+// runHook executes a project-declared shell snippet in its own process group
+// with a hard timeout. When abort is non-nil, receiving a reason kills the hook
+// immediately (used so ABORT_SLOT interrupts a hung setup_cmd).
+func (a *Agent) runHook(
+	parent context.Context,
+	name, script, dir string,
+	env []string,
+	timeout time.Duration,
+	abort <-chan string,
+) error {
+	if timeout <= 0 {
+		timeout = 5 * time.Minute
+	}
+	ctx, cancel := context.WithTimeout(parent, timeout)
+	defer cancel()
+
+	cmd := exec.Command("/bin/sh", "-c", script) //nolint:gosec
+	cmd.Dir = dir
+	cmd.Env = env
+	cmd.SysProcAttr = sysProcAttr()
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &out
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("%s: start failed: %w", name, err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+
+	stop := make(chan struct{})
+	defer close(stop)
+	go func() {
+		select {
+		case <-ctx.Done(): // timeout or parent cancellation
+			killProcessGroup(cmd.Process.Pid)
+		case reason := <-abort: // nil channel blocks forever when no abort
+			log.Printf("%s aborted: %s", name, reason)
+			killProcessGroup(cmd.Process.Pid)
+		case <-stop:
+		}
+	}()
+
+	err := <-done
+	if ctx.Err() == context.DeadlineExceeded {
+		return fmt.Errorf("%s timed out after %s\n%s", name, timeout, lastLines(out.String(), 20))
+	}
+	if err != nil {
+		return fmt.Errorf("%s failed: %w\n%s", name, err, lastLines(out.String(), 20))
+	}
+	return nil
 }

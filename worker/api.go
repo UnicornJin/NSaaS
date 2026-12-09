@@ -112,15 +112,17 @@ type SlotEvent struct {
 
 // RunPlan mirrors control_plane.models.RunPlan.
 type RunPlan struct {
-	Argv         []string          `json:"argv"`
-	Cwd          string            `json:"cwd"`
-	SetupCmd     string            `json:"setup_cmd,omitempty"`
-	TeardownCmd  string            `json:"teardown_cmd,omitempty"`
-	Env          map[string]string `json:"env"`
-	FilesToWrite map[string]string `json:"files_to_write"`
-	CollectGlobs []string          `json:"collect_globs"`
-	TimeoutSec   *int              `json:"timeout_sec"`
-	NiceLevel    int               `json:"nice_level"`
+	Argv               []string          `json:"argv"`
+	Cwd                string            `json:"cwd"`
+	SetupCmd           string            `json:"setup_cmd,omitempty"`
+	TeardownCmd        string            `json:"teardown_cmd,omitempty"`
+	SetupTimeoutSec    int               `json:"setup_timeout_sec,omitempty"`
+	TeardownTimeoutSec int               `json:"teardown_timeout_sec,omitempty"`
+	Env                map[string]string `json:"env"`
+	FilesToWrite       map[string]string `json:"files_to_write"`
+	CollectGlobs       []string          `json:"collect_globs"`
+	TimeoutSec         *int              `json:"timeout_sec"`
+	NiceLevel          int               `json:"nice_level"`
 }
 
 // ReserveLeasePayload is the RESERVE_LEASE command body.

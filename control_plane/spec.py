@@ -47,6 +47,7 @@ class ExperimentSpec:
     tasks: list[dict[str, Any]] = field(default_factory=list)
     repo: str | None = None
     repo_id: str | None = None
+    fingerprint_exclude: list[str] = field(default_factory=list)
     tree_hash: str = MOCK_TREE_HASH
     raw_yaml: str = ""
 
@@ -106,19 +107,35 @@ def parse_spec(text: str) -> ExperimentSpec:
             "pre_build_cmd",
             "configure_if",
             "preserve_paths",
+            "build_cores",
+            "build_mem_mb",
         ):
             if key in build_block:
                 defaults[key] = build_block[key]
     if run_block:
         if not isinstance(run_block, dict):
             raise SpecError("run must be a mapping")
-        for key in ("cmd", "cwd", "env", "timeout_sec", "setup_cmd", "teardown_cmd"):
+        for key in (
+            "cmd",
+            "cwd",
+            "env",
+            "timeout_sec",
+            "setup_cmd",
+            "teardown_cmd",
+            "setup_timeout_sec",
+            "teardown_timeout_sec",
+        ):
             if key in run_block:
                 defaults["run_cmd" if key == "cmd" else f"run_{key}"] = run_block[key]
     if metrics_block:
         if not isinstance(metrics_block, dict):
             raise SpecError("metrics_extract must be a mapping")
         defaults["metrics_extract"] = metrics_block
+
+    fingerprint_block = doc.get("fingerprint") or {}
+    if fingerprint_block and not isinstance(fingerprint_block, dict):
+        raise SpecError("fingerprint must be a mapping")
+    fingerprint_exclude = [str(p) for p in (fingerprint_block.get("exclude") or [])]
     tasks = doc.get("tasks") or []
     if not isinstance(tasks, list) or any(not isinstance(t, dict) for t in tasks):
         raise SpecError("tasks must be a list of parameter mappings")
@@ -136,6 +153,7 @@ def parse_spec(text: str) -> ExperimentSpec:
         tasks=tasks,
         repo=str(doc["repo"]) if doc.get("repo") else None,
         repo_id=str(doc["repo_id"]) if doc.get("repo_id") else None,
+        fingerprint_exclude=fingerprint_exclude,
         tree_hash=str(doc.get("tree_hash") or MOCK_TREE_HASH),
         raw_yaml=text,
     )

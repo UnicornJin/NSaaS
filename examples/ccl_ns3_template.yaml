@@ -15,6 +15,12 @@ sim_type: ns3
 repo: .
 repo_id: ns3-ccl-microbench
 build_profile: debug
+# Project-private generated code: the distro protoc regenerates these files, so
+# keeping them out of the snapshot avoids a CMake re-run (and a 31-TU rebuild).
+fingerprint:
+  exclude:
+    - "extern/graph_frontend/chakra/et_def/et_def.pb.*"
+
 seed: 42
 defaults:
   cores: 1
