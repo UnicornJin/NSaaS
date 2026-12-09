@@ -248,3 +248,15 @@ def test_doctor_cli_passes_and_fails(monkeypatch, tmp_path: Path) -> None:
     main, _ = _patch_doctor(monkeypatch, tmp_path, control_ok=False)
     result = CliRunner().invoke(main.app, ["doctor"])
     assert result.exit_code == 1
+
+
+def test_resolve_worker_config_prefers_canonical_then_legacy(tmp_path: Path) -> None:
+    canonical = tmp_path / "config" / "worker.yaml"
+    legacy = tmp_path / "local" / "worker.yaml"
+    assert insight.resolve_worker_config(canonical, legacy) is None
+    legacy.parent.mkdir(parents=True)
+    legacy.write_text("node_id: n\n")
+    assert insight.resolve_worker_config(canonical, legacy) == legacy
+    canonical.parent.mkdir(parents=True)
+    canonical.write_text("node_id: n\n")
+    assert insight.resolve_worker_config(canonical, legacy) == canonical

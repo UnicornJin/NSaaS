@@ -156,7 +156,7 @@ def doctor_cmd() -> None:
     from cli import insight
     from cli.client import CONFIG_PATH
     from cli.deploy import repo_root as deploy_root
-    from cli.join import WORKER_CONFIG, detect_os
+    from cli.join import LEGACY_WORKER_CONFIG, WORKER_CONFIG, detect_os
 
     cfg = Config.load()
     report = insight.DoctorReport()
@@ -179,7 +179,11 @@ def doctor_cmd() -> None:
         )
 
     report.checks.append(insight.check_disk(Path.home() / ".local" / "nsaas"))
-    report.checks.append(insight.check_worker(WORKER_CONFIG, detect_os()))
+    worker_config = insight.resolve_worker_config(WORKER_CONFIG, LEGACY_WORKER_CONFIG)
+    if worker_config is not None:
+        report.checks.append(insight.check_worker(worker_config, detect_os()))
+    else:
+        report.add("worker", True, "not a worker on this host")
 
     table = Table(title="nsaas doctor", header_style="bold", padding=(0, 1))
     table.add_column("check", no_wrap=True)

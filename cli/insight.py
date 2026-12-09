@@ -184,6 +184,14 @@ def check_disk(path: Path, floor_gb: float = 5.0) -> CheckResult:
     )
 
 
+def resolve_worker_config(*candidates: Path) -> Path | None:
+    """First existing worker.yaml (supports the legacy ~/.local/nsaas path)."""
+    for path in candidates:
+        if path.is_file():
+            return path
+    return None
+
+
 def check_worker(worker_config: Path, os_name: str, control_port: int = 8099) -> CheckResult:
     if not worker_config.is_file():
         return CheckResult("worker", True, "not a worker on this host")

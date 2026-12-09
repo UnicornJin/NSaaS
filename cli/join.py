@@ -16,7 +16,10 @@ import httpx
 import yaml
 
 CONFIG_PATH = Path("~/.nsaas/config.yaml").expanduser()
-WORKER_CONFIG = Path("~/.local/nsaas/worker.yaml").expanduser()
+# Canonical worker config path (matches the Go worker default and the
+# deploy config patch): ~/.config/nsaas/worker.yaml
+WORKER_CONFIG = Path("~/.config/nsaas/worker.yaml").expanduser()
+LEGACY_WORKER_CONFIG = Path("~/.local/nsaas/worker.yaml").expanduser()
 WORKER_BIN = Path("~/.local/bin/nsaas-worker").expanduser()
 
 SYSTEMD_DIR = Path("~/.config/systemd/user").expanduser()
