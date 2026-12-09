@@ -99,7 +99,14 @@ def parse_spec(text: str) -> ExperimentSpec:
     if build_block:
         if not isinstance(build_block, dict):
             raise SpecError("build must be a mapping")
-        for key in ("subdir", "configure_cmd", "build_cmd", "preserve_paths"):
+        for key in (
+            "subdir",
+            "configure_cmd",
+            "build_cmd",
+            "pre_build_cmd",
+            "configure_if",
+            "preserve_paths",
+        ):
             if key in build_block:
                 defaults[key] = build_block[key]
     if run_block:

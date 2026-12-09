@@ -23,7 +23,7 @@ defaults:
 
 build:
   subdir: extern/network_backend/ns-3
-  configure_if: cmake-cache
+  configure_if: cmake-cache/build.ninja
   pre_build_cmd: |
     set -eu
     mkdir -p .nsaas/protobuf-shim

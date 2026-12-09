@@ -427,7 +427,7 @@ class ClusterService:
             if configure:
                 guard = str(params.get("configure_if") or "build")
                 parts.append(
-                    f"if [ ! -d {shlex.quote(guard)} ]; then " + join_cmd(list(configure)) + "; fi"
+                    f"if [ ! -e {shlex.quote(guard)} ]; then " + join_cmd(list(configure)) + "; fi"
                 )
             if build:
                 parts.append(join_cmd(list(build)))

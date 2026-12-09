@@ -101,7 +101,7 @@ def test_build_overrides_build_and_configure(service: ClusterService) -> None:
     assert "cd ns-3-dev" in script
     assert "./ns3 configure --enable-examples" in script
     assert "./ns3 build -j {JOBS}" in script
-    assert "[ ! -d build ]" in script  # configure stays one-shot
+    assert "[ ! -e build ]" in script  # configure stays one-shot
 
 
 def test_build_override_subdir_only_wraps_default() -> None:
@@ -210,7 +210,7 @@ def test_pre_build_command_composes_with_configure(service: ClusterService) -> N
     assert lines[0] == "set -eu"
     assert lines[1] == "mkdir -p .nsaas && echo shim"       # pre-build first
     assert lines[2] == "cd ns-3"                            # then the subdir
-    assert "if [ ! -d cmake-cache ]" in script              # configure_if honoured
+    assert "if [ ! -e cmake-cache/build.ninja ]" in script              # configure_if honoured
     assert "-Dprotobuf_DIR={WORKSPACE}/.nsaas" in script    # worker resolves it
     assert "-j {JOBS}" in script
     assert plan.preserve_paths == ["cmake-cache", "build"]
