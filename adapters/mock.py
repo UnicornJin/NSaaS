@@ -134,7 +134,9 @@ class MockAdapter:
             nice_level=0,
         )
 
-    def parse_metrics(self, slot_result_dir: Path, exit_code: int) -> dict[str, Any]:
+    def parse_metrics(
+        self, slot_result_dir: Path, exit_code: int, params: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
         metrics: dict[str, Any] = {"exit_code": exit_code}
         candidate = Path(slot_result_dir) / "metrics.json"
         if candidate.is_file():

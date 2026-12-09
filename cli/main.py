@@ -24,6 +24,7 @@ import zstandard
 from adapters.registry import UnknownSimulator, get_adapter
 from control_plane.snapshot import (
     MAX_SNAPSHOT_BYTES,
+    compute_repo_id,
     compute_tree_hash,
     git_metadata,
     pack_snapshot,
@@ -116,6 +117,7 @@ def submit_cmd(
     stream_key = stream or parsed.stream_key
     snapshot_files: list[tuple[str, Path]] = []
     root: Path | None = None
+    repo_id = parsed.repo_id
     if parsed.sim_type != "mock":
         root = Path(repo or parsed.repo or Path.cwd()).expanduser().resolve()
         try:
@@ -131,6 +133,7 @@ def submit_cmd(
             return
         git = git_metadata(root)
         stream_key = stream or f"{os.uname().nodename}:{git.get('git_branch') or 'nogit'}"
+        repo_id = compute_repo_id(root, parsed.repo_id)
 
     console.print(
         f"[cyan]{parsed.name}[/cyan]: {len(combos)} task(s), sim=[bold]{parsed.sim_type}[/bold], "
@@ -138,11 +141,12 @@ def submit_cmd(
     )
     if root is not None:
         console.print(f"tree_hash=[bold]{tree_hash[:16]}[/bold]… ({len(snapshot_files)} source files)")
+        console.print(f"repo_id=[bold]{repo_id}[/bold]")
 
     with _api() as api:
         if root is not None:
             try:
-                _ensure_snapshot(api, tree_hash, root, snapshot_files, parsed, stream_key)
+                _ensure_snapshot(api, tree_hash, root, snapshot_files, parsed, stream_key, repo_id)
             except (ApiError, OSError) as exc:
                 _fail(exc)
                 return
@@ -172,6 +176,7 @@ def _ensure_snapshot(
     files: list[tuple[str, Path]],
     parsed: Any,
     stream_key: str,
+    repo_id: str,
 ) -> None:
     check = api.check_snapshot(tree_hash)
     if check.get("exists"):
@@ -188,7 +193,7 @@ def _ensure_snapshot(
             archive,
             {
                 "tree_hash": tree_hash,
-                "repo_id": parsed.name,
+                "repo_id": repo_id,
                 "sim_type": parsed.sim_type,
                 "stream_key": stream_key,
                 "origin_host": os.uname().nodename,

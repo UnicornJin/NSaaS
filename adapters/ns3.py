@@ -29,7 +29,8 @@ from control_plane.models import (
 )
 
 from adapters.base import AdapterError
-from adapters.metrics import parse_outputs
+from adapters.metrics import apply_extract, parse_outputs
+from adapters.placeholders import render_argv
 
 DEFAULT_EXCLUDES = [
     "build/**",
@@ -79,7 +80,7 @@ class NS3Adapter:
             script = (
                 "set -eu\n"
                 "cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release\n"
-                f"cmake --build build -j {jobs}\n"
+                "cmake --build build -j {JOBS}\n"
             )
         else:
             configure = _q(DEFAULT_CONFIGURE)
@@ -89,7 +90,7 @@ class NS3Adapter:
                 "if [ ! -d build ]; then\n"
                 f"  if [ -x ./ns3 ]; then ./ns3 configure {configure}; else python3 ./ns3 configure {configure}; fi\n"
                 "fi\n"
-                f"if [ -x ./ns3 ]; then ./ns3 build -j {jobs}; else python3 ./ns3 build -j {jobs}; fi\n"
+                "if [ -x ./ns3 ]; then ./ns3 build -j {JOBS}; else python3 ./ns3 build -j {JOBS}; fi\n"
             )
         return BuildPlan(
             strategy="on_worker_incremental",
@@ -105,11 +106,14 @@ class NS3Adapter:
         )
 
     def materialize_slot(self, params: dict[str, Any], seed: int, slot_ctx: SlotContext) -> RunPlan:
+        subdir = str(params.get("subdir") or "").strip("/")
+        run_cmd = params.get("run_cmd")
+
         target = str(params.get("target") or "").strip()
         binary = str(params.get("binary") or (f"build/{target}" if target else "")).strip()
-        if not binary:
-            raise AdapterError("ns3 adapter requires `target` (e.g. scratch/my-sim) or `binary`")
-        if binary.startswith("/") or ".." in binary.split("/"):
+        if not binary and not run_cmd:
+            raise AdapterError("ns3 adapter requires `target` (e.g. scratch/my-sim), `binary` or `run.cmd`")
+        if binary and (binary.startswith("/") or ".." in binary.split("/")):
             raise AdapterError("`binary` must be a relative path inside the workspace")
 
         run_args = [str(a) for a in params.get("run_args", [])]
@@ -121,26 +125,43 @@ class NS3Adapter:
         if params.get("seed_flag", False):
             run_args.append(f"--RngRun={seed}")
 
-        argv = [f"{{WORKSPACE}}/{binary}", *run_args]
+        if run_cmd:
+            argv = render_argv(list(run_cmd), params=params, seed=seed)
+            unresolved = [a for a in argv if "{param_" in a]
+            if unresolved:
+                raise AdapterError(
+                    "run.cmd references unknown parameters: " + ", ".join(unresolved)
+                )
+        else:
+            prefix = f"{{WORKSPACE}}/{subdir}/" if subdir else "{WORKSPACE}/"
+            argv = [f"{prefix}{binary}", *run_args]
         files: dict[str, str] = {}
         if params.get("config"):  # optional JSON/TOML-ish payload for the program
             import json
 
             files["ns3_config.json"] = json.dumps(params["config"], indent=2, sort_keys=True)
+        env = {"NSAAS_NS3_TARGET": target or binary}
+        for key, value in (params.get("run_env") or {}).items():
+            env[str(key)] = str(value)
         return RunPlan(
             argv=argv,
-            cwd="{SLOT_DIR}",
-            env={"NSAAS_NS3_TARGET": target or binary},
+            cwd=str(params.get("run_cwd") or "{SLOT_DIR}"),
+            env=env,
             files_to_write=files,
             collect_globs=["metrics.json", "results.json", "*.csv", "*.txt", "stdout.log", "stderr.log"],
-            timeout_sec=int(params.get("timeout_sec", 3600) or 3600),
+            timeout_sec=int(params.get("run_timeout_sec") or params.get("timeout_sec", 3600) or 3600),
             nice_level=int(params.get("nice_level", 0) or 0),
         )
 
-    def parse_metrics(self, slot_result_dir: Path, exit_code: int) -> dict[str, Any]:
-        return parse_outputs(
+    def parse_metrics(
+        self, slot_result_dir: Path, exit_code: int, params: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        metrics = parse_outputs(
             Path(slot_result_dir),
             exit_code,
             json_files=("metrics.json", "results.json"),
             csv_files=("metrics.csv", "results.csv"),
+        )
+        return apply_extract(
+            Path(slot_result_dir), metrics, (params or {}).get("metrics_extract")
         )

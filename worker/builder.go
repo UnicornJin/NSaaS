@@ -11,7 +11,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -25,9 +28,11 @@ type BuildPlan struct {
 	StreamKey     string            `json:"stream_key"`
 	BuildProfile  string            `json:"build_profile"`
 	CompileCmd    []string          `json:"compile_cmd"`
+	BuildCores    int               `json:"build_cores"`
 	Env           map[string]string `json:"env"`
 	PreservePaths []string          `json:"preserve_paths"`
 	ArtifactGlobs []string          `json:"artifact_globs"`
+	BuildMemMB    int               `json:"build_mem_mb"`
 }
 
 type buildMarker struct {
@@ -145,6 +150,7 @@ func (a *Agent) prepareWorkspace(
 	}
 	touchLastUsed(ws)
 	a.pruneWorkspaces(plan.RepoID, ws)
+	a.pruneAllWorkspaces(ws)
 	return ws, nil
 }
 
@@ -195,6 +201,11 @@ func (a *Agent) runCompile(ctx context.Context, slotID, ws string, plan BuildPla
 	if len(plan.CompileCmd) == 0 {
 		return nil
 	}
+	// Memory-aware parallelism: eva nodes compile at full width, the 16 GiB
+	// desktop never forks more compilers than it can hold.
+	jobs := a.effectiveJobs(plan)
+	plan.CompileCmd = substituteJobs(plan.CompileCmd, jobs)
+	log.Printf("build: %s uses -j%d (build_cores=%d, mem-aware)", shortHash(plan.TreeHash), jobs, plan.BuildCores)
 	logDir := filepath.Join(ws, ".nsaas")
 	if err := os.MkdirAll(logDir, 0o755); err != nil {
 		return err
@@ -579,4 +590,133 @@ func lastUsed(ws string) time.Time {
 		return info.ModTime()
 	}
 	return time.Time{}
+}
+
+// effectiveJobs caps compiler parallelism by cores, adapter request and RAM.
+func (a *Agent) effectiveJobs(plan BuildPlan) int {
+	usableCPU := runtime.NumCPU() - a.cfg.ReserveCPU
+	if usableCPU < 1 {
+		usableCPU = 1
+	}
+	a.mu.Lock()
+	busyCPU := len(a.builds) // other in-flight builds
+	var busyMem int64
+	for _, build := range a.builds {
+		busyMem += build.MemMB
+	}
+	for _, slot := range a.running {
+		busyCPU++
+		busyMem += slot.MemMB
+	}
+	a.mu.Unlock()
+
+	availCPU := usableCPU - busyCPU
+	if availCPU < 1 {
+		availCPU = 1
+	}
+
+	_, availMB, err := readMemory()
+	if err != nil || availMB <= 0 {
+		availMB = int64(usableCPU) * 2048
+	}
+	availMB -= a.cfg.ReserveMemMB + busyMem
+	if availMB < 0 {
+		availMB = 0
+	}
+	memJobs := int(availMB / 1536)
+	if memJobs < 1 {
+		memJobs = 1
+	}
+
+	want := plan.BuildCores
+	if want <= 0 {
+		want = 1
+	}
+	jobs := want
+	if availCPU < jobs {
+		jobs = availCPU
+	}
+	if memJobs < jobs {
+		jobs = memJobs
+	}
+	if jobs > 64 {
+		jobs = 64
+	}
+	if jobs < 1 {
+		jobs = 1
+	}
+	return jobs
+}
+
+var jobFlag = regexp.MustCompile(`-j\s*[0-9]+`)
+
+// substituteJobs expands {JOBS} and rewrites existing -jN flags.
+func substituteJobs(cmd []string, jobs int) []string {
+	out := make([]string, len(cmd))
+	for i, part := range cmd {
+		text := strings.ReplaceAll(part, "{JOBS}", strconv.Itoa(jobs))
+		text = jobFlag.ReplaceAllString(text, "-j"+strconv.Itoa(jobs))
+		out[i] = text
+	}
+	return out
+}
+
+// pruneAllWorkspaces enforces max_total_workspaces across every project.
+func (a *Agent) pruneAllWorkspaces(keep string) {
+	maxTotal := a.cfg.MaxTotalWorkspaces
+	if maxTotal <= 0 {
+		return
+	}
+	base := filepath.Join(a.cfg.WorkDir, "workspaces")
+	repos, err := os.ReadDir(base)
+	if err != nil {
+		return
+	}
+	type entry struct {
+		path string
+		used time.Time
+	}
+	var entries []entry
+	for _, repo := range repos {
+		if !repo.IsDir() {
+			continue
+		}
+		streams, err := os.ReadDir(filepath.Join(base, repo.Name()))
+		if err != nil {
+			continue
+		}
+		for _, stream := range streams {
+			if !stream.IsDir() {
+				continue
+			}
+			profiles, err := os.ReadDir(filepath.Join(base, repo.Name(), stream.Name()))
+			if err != nil {
+				continue
+			}
+			for _, profile := range profiles {
+				if !profile.IsDir() {
+					continue
+				}
+				path := filepath.Join(base, repo.Name(), stream.Name(), profile.Name())
+				entries = append(entries, entry{path: path, used: lastUsed(path)})
+			}
+		}
+	}
+	if len(entries) <= maxTotal {
+		return
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].used.After(entries[j].used) })
+	for _, victim := range entries[maxTotal:] {
+		if victim.path == keep {
+			continue
+		}
+		log.Printf("build: global LRU evicting %s (last used %s)", victim.path, victim.used.Format(time.RFC3339))
+		if err := os.RemoveAll(victim.path); err != nil {
+			log.Printf("build: global eviction failed: %v", err)
+			continue
+		}
+		streamDir := filepath.Dir(victim.path)
+		_ = os.Remove(streamDir)
+		_ = os.Remove(filepath.Dir(streamDir))
+	}
 }

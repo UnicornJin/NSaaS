@@ -21,7 +21,7 @@ from control_plane.models import (
 )
 
 from adapters.base import AdapterError
-from adapters.metrics import parse_outputs
+from adapters.metrics import apply_extract, parse_outputs
 
 DEFAULT_EXCLUDES = [
     "build/**",
@@ -57,7 +57,7 @@ class CMakeAdapter:
         script = (
             "set -eu\n"
             f"cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE={shlex.quote(profile)} {extra}\n"
-            f"cmake --build build -j {jobs}\n"
+            "cmake --build build -j {JOBS}\n"
         )
         return BuildPlan(
             strategy="on_worker_incremental",
@@ -91,5 +91,8 @@ class CMakeAdapter:
             nice_level=int(params.get("nice_level", 0) or 0),
         )
 
-    def parse_metrics(self, slot_result_dir: Path, exit_code: int) -> dict[str, Any]:
-        return parse_outputs(Path(slot_result_dir), exit_code)
+    def parse_metrics(
+        self, slot_result_dir: Path, exit_code: int, params: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        metrics = parse_outputs(Path(slot_result_dir), exit_code)
+        return apply_extract(Path(slot_result_dir), metrics, (params or {}).get("metrics_extract"))

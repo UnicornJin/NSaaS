@@ -10,12 +10,14 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import shlex
 import tempfile
 import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, ClassVar
 
+from adapters.placeholders import join_cmd
 from adapters.registry import get_adapter
 
 from control_plane.config import Settings
@@ -266,7 +268,11 @@ class ClusterService:
             try:
                 with tempfile.TemporaryDirectory(prefix="nsaas-metrics-") as tmp:
                     self.store.extract_tar_zst(slot["result_path"], Path(tmp))
-                    metrics = adapter.parse_metrics(Path(tmp), int(event.exit_code or 0))
+                    metrics = adapter.parse_metrics(
+                        Path(tmp),
+                        int(event.exit_code or 0),
+                        _unjson(group["params_json"], {}),
+                    )
             except Exception:  # missing/corrupt archive must not kill the scheduler
                 logger.exception("failed to extract metrics for slot %s", slot_id)
         if metrics is None:
@@ -403,16 +409,50 @@ class ClusterService:
 
         return frozenset(held)
 
+    def _apply_build_overrides(self, build_plan: Any, params: dict[str, Any]) -> Any:
+        """Honour project-declared ``build.subdir`` / ``configure_cmd`` / ``build_cmd``."""
+        subdir = str(params.get("subdir") or "").strip("/")
+        configure = params.get("configure_cmd")
+        build = params.get("build_cmd")
+        preserve = params.get("preserve_paths")
+        if preserve:
+            build_plan.preserve_paths = [str(p) for p in preserve]
+        if configure or build:
+            parts = ["set -eu"]
+            if subdir:
+                parts.append(f"cd {shlex.quote(subdir)}")
+            if configure:
+                parts.append(
+                    "if [ ! -d build ]; then " + join_cmd(list(configure)) + "; fi"
+                )
+            if build:
+                parts.append(join_cmd(list(build)))
+            build_plan.compile_cmd = ["/bin/sh", "-c", "\n".join(parts) + "\n"]
+        elif subdir and build_plan.compile_cmd:
+            script = build_plan.compile_cmd[-1]
+            body = script.split("\n", 1)[1] if "\n" in script else script
+            build_plan.compile_cmd = [
+                "/bin/sh", "-c", f"set -eu\ncd {shlex.quote(subdir)}\n{body}"
+            ]
+        return build_plan
+
     def _build_plan_for(self, group: Any, experiment: Any, adapter: Any) -> Any:
         snapshot = SnapshotMeta(
             tree_hash=experiment["tree_hash"],
-            repo_id=experiment["sim_type"],
+            repo_id=self._snapshot_repo_id(experiment["tree_hash"], experiment["sim_type"]),
             sim_type=experiment["sim_type"],
             stream_key=experiment["stream_key"],
             origin_host="control-plane",
             origin_path="/",
         )
-        return adapter.make_build_plan(snapshot, experiment["build_profile"], int(group["cores_per_slot"]))
+        plan = adapter.make_build_plan(
+            snapshot, experiment["build_profile"], int(group["cores_per_slot"])
+        )
+        return self._apply_build_overrides(plan, _unjson(group["params_json"], {}))
+
+    def _snapshot_repo_id(self, tree_hash: str, fallback: str) -> str:
+        row = self.db.query_one("SELECT repo_id FROM snapshots WHERE tree_hash=?", (tree_hash,))
+        return str(row["repo_id"]) if row is not None else fallback
 
     @staticmethod
     def _node_env_sig(node: dict[str, Any]) -> str:
@@ -733,15 +773,7 @@ class ClusterService:
             )
             for s in slots
         ]
-        snapshot = SnapshotMeta(
-            tree_hash=experiment["tree_hash"],
-            repo_id=experiment["sim_type"],
-            sim_type=experiment["sim_type"],
-            stream_key=experiment["stream_key"],
-            origin_host="control-plane",
-            origin_path="/",
-        )
-        build_plan = adapter.make_build_plan(snapshot, experiment["build_profile"], int(group["cores_per_slot"]))
+        build_plan = self._build_plan_for(group, experiment, adapter)
         snapshot_path = ""
         if build_plan.compile_cmd and experiment["tree_hash"] != "0" * 64:
             snapshot_path = f"snapshots/{experiment['tree_hash']}.tar.zst"

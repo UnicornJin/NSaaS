@@ -184,6 +184,34 @@ def pack_snapshot(
     return dest.stat().st_size
 
 
+def git_remote(root: Path) -> str | None:
+    try:
+        out = subprocess.run(
+            ["git", "remote", "get-url", "origin"],
+            cwd=root, capture_output=True, text=True, timeout=15, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    remote = out.stdout.strip()
+    return remote or None
+
+
+def compute_repo_id(root: Path, explicit: str | None = None) -> str:
+    """Globally unique project id.
+
+    Two machines can both have ``~/ns-3-dev``; keying workspaces by directory
+    name alone would make them share a build workspace. The id therefore hashes
+    the git origin (or ``host:path`` when there is no remote) and keeps a
+    readable directory-name prefix.
+    """
+    if explicit:
+        return explicit
+    root = Path(root).resolve()
+    basis = git_remote(root) or f"{os.uname().nodename}:{root}"
+    digest = hashlib.sha256(basis.encode("utf-8")).hexdigest()[:8]
+    return f"{root.name}-{digest}"
+
+
 def git_metadata(root: Path) -> dict[str, str | None]:
     def run(*args: str) -> str | None:
         try:

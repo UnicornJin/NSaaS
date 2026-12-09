@@ -31,7 +31,9 @@ class SimulatorAdapter(Protocol):
 
     def materialize_slot(self, params: dict[str, Any], seed: int, slot_ctx: SlotContext) -> RunPlan: ...
 
-    def parse_metrics(self, slot_result_dir: Path, exit_code: int) -> dict[str, Any]: ...
+    def parse_metrics(
+        self, slot_result_dir: Path, exit_code: int, params: dict[str, Any] | None = None
+    ) -> dict[str, Any]: ...
 
 
 class AdapterError(ValueError):

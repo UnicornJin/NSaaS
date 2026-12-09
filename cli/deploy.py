@@ -220,6 +220,49 @@ def drain(host: str, node_id: str, timeout: float) -> int:
     return remaining
 
 
+WORKER_CONFIG_PATCH = r"""
+import json, pathlib, re, sys
+
+updates = json.loads(sys.argv[1])
+path = pathlib.Path.home() / ".config" / "nsaas" / "worker.yaml"
+if path.is_file():
+    text = path.read_text()
+    for key, value in updates.items():
+        pattern = rf"^{re.escape(key)}:.*$"
+        if re.search(pattern, text, re.MULTILINE):
+            text = re.sub(pattern, f"{key}: {value}", text, flags=re.MULTILINE)
+        else:
+            if not text.endswith("\n"):
+                text += "\n"
+            text += f"{key}: {value}\n"
+    path.write_text(text)
+    print("patched", path)
+"""
+
+
+def ensure_worker_config(host: str, node: dict[str, Any]) -> None:
+    """Merge the current GC/LRU knobs into the node's worker.yaml.
+
+    Small-disk nodes (node-c, 38 GiB) keep fewer workspaces and artifacts; the
+    values are derived from the reported free space so the policy follows the
+    hardware instead of a hardcoded host list.
+    """
+    small = int(node.get("disk_free_gb") or 0) < 60
+    updates = {
+        "max_cached_artifacts": "3" if small else "10",
+        "max_total_workspaces": "2" if small else "6",
+        "keep_failed_slots": "5",
+        "build_lock_wait_sec": "1800",
+        "build_timeout_sec": "3600",
+    }
+    result = subprocess.run(
+        ["ssh", host, "python3", "-", json.dumps(updates)],
+        input=WORKER_CONFIG_PATCH, capture_output=True, text=True, timeout=60,
+    )
+    if result.returncode != 0:
+        raise DeployError(f"worker config patch failed on {host}:\n{result.stderr.strip()}")
+
+
 def restart_worker(host: str, binary: Path, os_name: str) -> None:
     target = f"{host}:.local/bin/nsaas-worker"
     subprocess.run(
@@ -276,6 +319,7 @@ def rolling_update(
             log(f"{node_id}: drained")
 
         log(f"{node_id}: pushing {binary.name} and restarting")
+        ensure_worker_config(node_id, node)
         restart_worker(node_id, binary, os_name)
         node_after = wait_online(base_url, token, node_id, agent_version)
         log(f"{node_id}: ONLINE (agent {node_after['agent_version']})")

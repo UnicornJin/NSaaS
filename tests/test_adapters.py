@@ -36,7 +36,7 @@ def test_ns3_build_plan_is_incremental_and_preserves_state() -> None:
     assert plan.compile_cmd[:2] == ["/bin/sh", "-c"]
     assert "./ns3 configure" in script
     assert "[ ! -d build ]" in script, "configure must only run when build/ is absent"
-    assert "./ns3 build" in script and "-j 8" in script
+    assert "./ns3 build" in script and "-j {JOBS}" in script
     assert plan.preserve_paths == ["build", "cmake-cache"]
     assert plan.strategy == "on_worker_incremental"
 
@@ -45,7 +45,7 @@ def test_ns3_cmake_builder_escape_hatch() -> None:
     plan = NS3Adapter().make_build_plan(SNAPSHOT, "cmake", jobs=4)
     script = plan.compile_cmd[-1]
     assert "cmake -S . -B build -G Ninja" in script
-    assert "cmake --build build -j 4" in script
+    assert "cmake --build build -j {JOBS}" in script
     assert "build" in plan.preserve_paths
 
 
@@ -106,7 +106,7 @@ def test_htsim_requires_bare_binary() -> None:
 def test_htsim_build_plan_uses_make() -> None:
     plan = HTSimAdapter().make_build_plan(SNAPSHOT, "datacenter", jobs=16)
     script = plan.compile_cmd[-1]
-    assert "make -j16 datacenter" in script
+    assert "make -j{JOBS} datacenter" in script
     assert "build" in plan.preserve_paths and "obj" in plan.preserve_paths
 
 
@@ -118,7 +118,7 @@ def test_cmake_build_and_run_plan() -> None:
     plan = adapter.make_build_plan(SNAPSHOT, "Release", jobs=2)
     script = plan.compile_cmd[-1]
     assert "cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release" in script
-    assert "cmake --build build -j 2" in script
+    assert "cmake --build build -j {JOBS}" in script
     run = adapter.materialize_slot({"target": "simrun", "run_args": ["--n", "4"]}, 0, _ctx())
     assert run.argv == ["{WORKSPACE}/build/simrun", "--n", "4"]
 
@@ -185,7 +185,7 @@ def test_days_build_plan_is_distributed_cargo() -> None:
     plan = DaysAdapter().make_build_plan(SNAPSHOT, "release", jobs=8)
     assert plan.strategy == "builder_distribute"
     assert plan.compile_cmd[0] == "/bin/sh"
-    assert "cargo build --release" in plan.compile_cmd[-1]
+    assert "cargo build -j {JOBS} --release" in plan.compile_cmd[-1]
     assert plan.preserve_paths == ["target"]
     assert plan.artifact_globs == ["target/release/*"]
 

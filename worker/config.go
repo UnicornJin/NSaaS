@@ -32,9 +32,10 @@ type Config struct {
 	PollWaitSec  int `yaml:"poll_wait_sec"`
 
 	// Incremental build workspaces.
-	MaxBuildStreams  int `yaml:"max_build_streams"`
-	BuildLockWaitSec int `yaml:"build_lock_wait_sec"`
-	BuildTimeoutSec  int `yaml:"build_timeout_sec"`
+	MaxBuildStreams    int `yaml:"max_build_streams"`
+	MaxTotalWorkspaces int `yaml:"max_total_workspaces"`
+	BuildLockWaitSec   int `yaml:"build_lock_wait_sec"`
+	BuildTimeoutSec    int `yaml:"build_timeout_sec"`
 
 	// Local disk hygiene.
 	MaxCachedArtifacts int `yaml:"max_cached_artifacts"`
@@ -118,6 +119,9 @@ func LoadConfig(path string) (Config, error) {
 	}
 	if cfg.MaxBuildStreams <= 0 {
 		cfg.MaxBuildStreams = 3
+	}
+	if cfg.MaxTotalWorkspaces <= 0 {
+		cfg.MaxTotalWorkspaces = 6
 	}
 	if cfg.BuildLockWaitSec <= 0 {
 		cfg.BuildLockWaitSec = 1800
