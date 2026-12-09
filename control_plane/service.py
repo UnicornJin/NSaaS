@@ -424,6 +424,16 @@ class ClusterService:
             build_plan.build_cores = max(1, int(params["build_cores"]))
         if params.get("build_mem_mb"):
             build_plan.build_mem_mb = max(64, int(params["build_mem_mb"]))
+        # Files excluded from the snapshot are generated locally; keep them so a
+        # sync neither deletes them nor churns their mtime on every build.
+        excluded = params.get("fingerprint_exclude") or []
+        if excluded:
+            preserve_list = list(build_plan.preserve_paths)
+            for pattern in excluded:
+                pattern = str(pattern).strip()
+                if pattern and pattern not in preserve_list:
+                    preserve_list.append(pattern)
+            build_plan.preserve_paths = preserve_list
         if configure or build or pre:
             parts = ["set -eu"]
             if pre:

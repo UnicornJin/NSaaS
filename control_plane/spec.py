@@ -136,6 +136,8 @@ def parse_spec(text: str) -> ExperimentSpec:
     if fingerprint_block and not isinstance(fingerprint_block, dict):
         raise SpecError("fingerprint must be a mapping")
     fingerprint_exclude = [str(p) for p in (fingerprint_block.get("exclude") or [])]
+    if fingerprint_exclude:
+        defaults["fingerprint_exclude"] = fingerprint_exclude
     tasks = doc.get("tasks") or []
     if not isinstance(tasks, list) or any(not isinstance(t, dict) for t in tasks):
         raise SpecError("tasks must be a list of parameter mappings")

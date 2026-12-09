@@ -10,6 +10,7 @@ import (
 	"log"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -396,6 +397,12 @@ func isPreserved(rel string, preserve []string) bool {
 		p = strings.Trim(strings.TrimSpace(p), "/")
 		p = strings.TrimSuffix(p, "/**")
 		if p == "" {
+			continue
+		}
+		if strings.ContainsAny(p, "*?[") {
+			if ok, err := path.Match(p, rel); err == nil && ok {
+				return true
+			}
 			continue
 		}
 		if rel == p || strings.HasPrefix(rel, p+"/") {

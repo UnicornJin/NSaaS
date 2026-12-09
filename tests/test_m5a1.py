@@ -145,3 +145,19 @@ def test_merge_config_ignores_nested_lookalike_keys() -> None:
     text = "node_id: n1\n# max_total_workspaces: 1\n"
     out = merge_config(text, {"max_total_workspaces": "6"})
     assert "\nmax_total_workspaces: 6" in out
+
+
+def test_fingerprint_exclude_is_preserved_on_the_worker(service: ClusterService, db, clock) -> None:
+    """Excluded generated files must not be hashed *and* must survive sync."""
+    plan = _plan(
+        service,
+        db,
+        clock,
+        {
+            "target": "scratch/x",
+            "fingerprint_exclude": ["extern/graph_frontend/chakra/et_def/et_def.pb.*"],
+            "preserve_paths": ["build"],
+        },
+    )
+    assert "build" in plan.preserve_paths
+    assert "extern/graph_frontend/chakra/et_def/et_def.pb.*" in plan.preserve_paths

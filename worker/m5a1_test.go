@@ -126,3 +126,19 @@ func TestTeardownTimeoutIsBoundedAndNonFatal(t *testing.T) {
 		t.Fatalf("teardown child %d survived the timeout", childPid)
 	}
 }
+
+func TestIsPreservedSupportsGlobPatterns(t *testing.T) {
+	preserve := []string{"extern/et_def/et_def.pb.*", "build"}
+	cases := map[string]bool{
+		"extern/et_def/et_def.pb.cc":    true,
+		"extern/et_def/et_def.pb.h":     true,
+		"extern/et_def/et_def.proto":    false,
+		"extern/et_def/nested/other.cc": false,
+		"build/x.o":                     true,
+	}
+	for rel, want := range cases {
+		if got := isPreserved(rel, preserve); got != want {
+			t.Fatalf("isPreserved(%q) = %v, want %v", rel, got, want)
+		}
+	}
+}
