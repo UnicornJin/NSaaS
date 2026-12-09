@@ -22,8 +22,8 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 
-# carrier-grade NAT range is the carrier-grade NAT range used by overlay meshes; a public
-# repo must not embed real addresses from it.
+# Overlay meshes typically use the carrier-grade NAT range; a public repo must
+# not embed real addresses from it.
 CGNAT = re.compile(r"\b100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b")
 # Absolute personal home directories. A handful of generic names are allowed in
 # documentation examples.
