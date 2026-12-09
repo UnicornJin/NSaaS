@@ -84,6 +84,52 @@ df = pq.read_table("results/<exp>/metrics.parquet").to_pandas()
 df.groupby("param_tag")["metric_mbps"].describe()
 ```
 
+## 3.1 Working on an external project (the normal case)
+
+Projects live outside this repo. Install the CLI once, then work from the project checkout:
+
+```sh
+uv tool install --editable ~/nsaas     # `nsaas` on PATH for every directory
+
+cd ~/projects/example-ns3-ccl
+nsaas submit nsaas_ccl_exp.yaml        # repo: "." is resolved against cwd
+nsaas logs <slot_id> -f
+nsaas pull <exp_id> -o /tmp/ccl_results
+```
+
+The experiment file owns everything project-specific (see `examples/ccl_ns3_template.yaml`): the
+ns-3 subdirectory, a protobuf CMake shim written by `build.pre_build_cmd`, per-slot
+topology/output setup, and a `run.teardown_cmd` that turns the simulator report into
+`metrics.json`:
+
+```yaml
+sim_type: ns3
+repo: .
+repo_id: ns3-ccl-microbench      # stable across machines; defaults to git-origin hash
+build:
+  subdir: extern/network_backend/ns-3
+  pre_build_cmd: |                  # codegen / shims at the workspace root
+  configure_if: cmake-cache/build.ninja
+  configure_cmd: [cmake, -S, ., -B, cmake-cache, -DNS3_MPI=ON, -Dprotobuf_DIR={WORKSPACE}/.nsaas/shim]
+  build_cmd: [cmake, --build, cmake-cache, -j, "{JOBS}"]
+  preserve_paths: [extern/network_backend/ns-3/cmake-cache, extern/network_backend/ns-3/build]
+run:
+  cmd: ["{WORKSPACE}/extern/network_backend/ns-3/build/scratch/ns3.42-AstraSimNetwork-debug", ...]
+  cwd: "{SLOT_DIR}/work/ns3/build/scratch"
+  setup_cmd: |                      # per-slot isolation for cwd-relative outputs
+  teardown_cmd: |                   # report -> metrics.json
+metrics_extract:
+  files: ["metrics.json"]
+  stdout: {packet_payload_bytes: "Packet payload size:\\s*([0-9]+)"}
+matrix:
+  network: [placeholder, ecmp_baseline, solution]
+  workload: [32mb, 64mb]
+```
+
+No NSaaS code change is needed for a new simulator/project: `{JOBS}` is memory-aware, and
+`preserve_paths` keep the incremental build cache so re-submitting after a one-file edit rebuilds
+only the affected targets.
+
 ## 4. Deploy framework changes
 
 ```sh

@@ -62,7 +62,10 @@ build:
     - scratch_AstraSimNetwork
     - -j
     - "{JOBS}"
-  preserve_paths: ["cmake-cache", "build"]
+  # paths are relative to the WORKSPACE root, and the ns-3 tree lives in a subdir
+  preserve_paths:
+    - extern/network_backend/ns-3/cmake-cache
+    - extern/network_backend/ns-3/build
 
 run:
   cwd: "{SLOT_DIR}/work/ns3/build/scratch"

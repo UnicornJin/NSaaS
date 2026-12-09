@@ -64,6 +64,10 @@ Every experiment moves through three immutable, content-addressed stages:
 - Records provenance: `origin_host`, `origin_path`, `git_branch`, `git_commit`, optional `snapshots/<tree_hash>.dirty.patch`
   (`git diff HEAD --binary -- .`, scoped to the repo root), and **`stream_key`** (default `<origin_host>:<git_branch>`,
   overridable via `--stream`).
+- **`repo_id` is globally unique.** It comes from `exp.yaml: repo_id`, else `sha256(git remote get-url origin ||
+  host:path)[:8]` prefixed with the directory name (e.g. `ns-3-dev-1a2b3c4d`). Two machines may both keep a checkout in
+  `~/ns-3-dev` without sharing a build workspace. Root-level `nsaas_*.yaml` specs are **excluded** from the snapshot, so
+  editing the experiment file never changes `tree_hash`.
 
 ### 2.2 Build Layer (`BuildStrategy` & `BuildArtifact`)
 Two build strategies are supported per adapter:
@@ -80,7 +84,12 @@ Two build strategies are supported per adapter:
      4. runs `BuildPlan.compile_cmd` in the workspace (process group isolated, `Pdeathsig=SIGKILL` on Linux) and uploads
         the log to `builds/<repo>/<stream>/<profile>/<node>/<tree>.log`.
    - LRU: after a build, workspaces under `<repo_id>` are pruned to `max_build_streams` (3 on node-a/node-b, 1 on
-     node-c), least-recently-used first, never the workspace just built.
+     node-c), least-recently-used first, never the workspace just built. A second, **global** pass enforces
+     `max_total_workspaces` across *all* projects (6 on node-a/node-b, 2 on node-c) so many small projects cannot
+     fill a disk together.
+   - **Memory-aware parallelism**: adapters emit `-j {JOBS}`. Before compiling, the worker computes
+     `min(build_cores, usable_cpus, usable_mem_mb // 1536)` and rewrites `{JOBS}` (and any literal `-jN`). eva nodes
+     compile at full width; the 16 GiB desktop uses ~3-5 jobs while building ns-3 and never OOMs.
 2. **`builder_distribute`** (Default for `days` Rust release builds):
    - Control Plane selects one high-CPU `stable` worker matching `(os, arch, libc_sig)` to compile once.
    - Worker packages binary output into `artifact_<build_hash>.tar.zst` and uploads to Object Store.
@@ -289,6 +298,34 @@ class SimulatorAdapter(Protocol):
     ) -> RunPlan: ...
     def parse_metrics(self, slot_result_dir: Path, exit_code: int) -> dict: ...
 ```
+
+### Declarative project hooks (no NSaaS code changes for a new project)
+`exp.yaml` may own the build/run pipeline of an arbitrary repository. Every key below is merged into each task's params,
+participates in `run_hash`, and is rendered by the Control Plane into `BuildPlan`/`RunPlan`:
+
+```yaml
+build:
+  subdir: extern/network_backend/ns-3     # simulator lives in a subdirectory
+  pre_build_cmd: |                        # shell at the workspace root (codegen, shims)
+  configure_if: cmake-cache/build.ninja   # configure only when this path is absent
+  configure_cmd: [cmake, -S, ., -B, cmake-cache, -Dprotobuf_DIR={WORKSPACE}/.nsaas/shim]
+  build_cmd: [cmake, --build, cmake-cache, -j, "{JOBS}"]
+  preserve_paths: [extern/network_backend/ns-3/cmake-cache, extern/network_backend/ns-3/build]
+run:
+  cmd: ["{WORKSPACE}/bin/sim", "--algo={param_algo}", "--seed={SEED}"]
+  cwd: "{SLOT_DIR}"
+  setup_cmd: |                            # shell in {SLOT_DIR} before argv
+  teardown_cmd: |                         # shell in {SLOT_DIR} after argv (e.g. report -> metrics.json)
+  env: {CCL_DEBUG: "1"}
+  timeout_sec: 5400
+metrics_extract:
+  files: ["result.json", "*.csv"]
+  stdout: {throughput_mbps: "Throughput:\\s*([0-9.]+)"}
+```
+
+Placeholders: adapters resolve `{SEED}` and `{param_*}` (unknown `{param_*}` is a hard error); the worker resolves
+`{WORKSPACE}`, `{SLOT_DIR}`, `{ARTIFACT_DIR}` and `{JOBS}`. `preserve_paths` are **relative to the workspace root**, so
+they must include the `subdir` prefix when the build tree lives in a subdirectory.
 
 ### Simulator-Specific Notes
 - **`mock`** (Milestone 1): Runs a simple shell/binary test command, supports configurable sleep, memory allocation, exit codes, and `gang_size > 1` TCP echo/barrier verification to test Gang scheduling without compiling heavy C++/Rust code. Its `BuildPlan.compile_cmd` is **empty**, which tells the worker to skip the build phase entirely.
