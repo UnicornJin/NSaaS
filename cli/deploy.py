@@ -343,9 +343,9 @@ if path.is_file():
 def ensure_worker_config(host: str, node: dict[str, Any], force: bool = False) -> None:
     """Merge the current GC/LRU knobs into the node's worker.yaml.
 
-    Small-disk nodes (node-c, 38 GiB) keep fewer workspaces and artifacts; the
-    values are derived from the reported free space so the policy follows the
-    hardware instead of a hardcoded host list.
+    Small-disk nodes keep fewer workspaces and artifacts; the values are derived
+    from the reported free space so the policy follows the hardware instead of a
+    hardcoded host list.
     """
     small = int(node.get("disk_free_gb") or 0) < 60
     updates = {

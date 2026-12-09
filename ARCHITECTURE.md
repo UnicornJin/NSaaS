@@ -7,34 +7,34 @@ NSaaS separates **machine identity** from **functional roles**. Any machine in t
 ### 1.1 Node Roles & Tiers
 | Role | Cardinality | Description |
 | :--- | :--- | :--- |
-| `control` | 1 (always-on) | Runs Gateway API (FastAPI), SQLite WAL state store, Gang Scheduler, Object Store. Default host: `node-a`. |
+| `control` | 1 (always-on) | Runs Gateway API (FastAPI), SQLite WAL state store, Gang Scheduler, Object Store. Default host: the control host. |
 | `dev` | N (any OS) | Runs `nsaas` CLI. Can submit source snapshots, monitor logs, pull results, and deploy framework updates. May sleep/disconnect freely. Every node in this cluster is also a `dev` seat (own checkout + `~/.nsaas/config.yaml`), and experiments record the submitting seat as `origin_host`. |
 | `worker` | N (Linux/macOS) | Runs `nsaas-worker` (Go static binary). Reports hardware metrics, executes builds, and runs simulation slots. |
 
 Workers are further classified by **`tier`**:
-- **`stable`**: Always-on servers/desktops (e.g., `node-a`, `node-b`, `node-c`). Eligible for long jobs, shared builds, and multi-node Gang tasks (`gang_size > 1`).
-- **`ephemeral`**: Laptops/workstations (e.g., workspace host). Supports `nsaas worker pause/resume`. Eligible **only** for `gang_size == 1` tasks; tasks auto-reschedule if the node disconnects.
+- **`stable`**: Always-on servers/desktops. Eligible for long jobs, shared builds, and multi-node Gang tasks (`gang_size > 1`).
+- **`ephemeral`**: Laptops/workstations. Supports `nsaas worker pause/resume`. Eligible **only** for `gang_size == 1` tasks; tasks auto-reschedule if the node disconnects.
 
 ### 1.2 Network Planes
-- **Control Plane Network**: Tailscale mesh (`control_addr`, e.g., `http://node-a:8080`). Used for heartbeats, leases, artifact transfer, and log streaming. Auth via static cluster bearer token (`Authorization: Bearer <token>`).
-- **Data Plane Fabrics**: Named network interfaces reported by each worker (e.g., `fabrics: {"rack-lan": "198.51.100.10", "tailscale": "100.x.y.z"}`). Multi-node `days` Gang jobs require all assigned workers to share the specified `fabric` tag (e.g., `rack-lan` between `node-a` and `node-b`).
+- **Control Plane Network**: Overlay mesh (`control_addr`, e.g., `http://<control-host>:8080`). Used for heartbeats, leases, artifact transfer, and log streaming. Auth via static cluster bearer token (`Authorization: Bearer <token>`).
+- **Data Plane Fabrics**: Named network interfaces reported by each worker (e.g., `fabrics: {"rack-lan": "198.51.100.10", "tailscale": "100.x.y.z"}`). Multi-node `days` Gang jobs require all assigned workers to share the specified `fabric` tag (e.g., a `rack-lan` pair).
 
 #### 1.2.1 Fabric Registry (current physical cluster)
 | Fabric tag | Members | Addresses | Link | Gang-eligible |
 | :--- | :--- | :--- | :--- | :--- |
-| `rack-lan` | `node-a`, `node-b` | `198.51.100.1`, `198.51.100.2` | 100 GbE | **yes** (`gang_size > 1`) |
+| `rack-lan` | fabric-attached nodes | e.g. `198.51.100.1`, `198.51.100.2` | low-latency L2 (e.g. 100 GbE) | **yes** (`gang_size > 1`) |
 | `tailscale` | all nodes | `100.x.y.z` | DERP relay / direct | no (control plane only) |
 
 Enforced rules (see `docs/cluster_probe.md` for the measurements behind them):
-- `node-a` / `node-b` advertise **`rack-lan` + `tailscale`**.
-- `node-c` advertises **only `tailscale`** — it is not L2-adjacent to the eva rack, so it must never be gang-scheduled. A `tier=stable` node with no shared fabric is still filtered out by `required_fabric in fabrics`.
-- **`198.51.100.0/24` is dangling** (`node-a` port B has no linked peer on `node-b`) and MUST NEVER be advertised as a fabric.
+- Fabric-attached nodes advertise the fast fabric **and** the overlay.
+- Overlay-only nodes advertise **only `tailscale`**; a `tier=stable` node with no shared fabric is still filtered out by `required_fabric in fabrics`.
+- Never advertise an interface that has no reachable peer on the fabric.
 - Fabric tags are the *only* authority for gang placement; `tier` never overrides a missing fabric.
 
 ### 1.3 Object Store & Disk Watermarks
-- The authoritative Object Store lives on the Control Plane host (`node-a`) at `~/.local/nsaas/store`, content-addressed by relative path (`snapshots/`, `artifacts/`, `results/`, `logs/`).
+- The authoritative Object Store lives on the Control Plane host at `~/.local/nsaas/store`, content-addressed by relative path (`snapshots/`, `artifacts/`, `results/`, `logs/`).
 - The Control Plane enforces a **50 GB free-space floor** (`NSAAS_STORE_FLOOR_GB`, default `50`) before accepting any object write; it answers `507 Insufficient Storage` below the floor.
-- Every Worker enforces its own configurable **`disk_floor_gb`** (default `50`, `15` on `node-c`) before accepting a lease, and reports `disk_free_gb` in its heartbeat so the scheduler can filter on it.
+- Every Worker enforces its own configurable **`disk_floor_gb`** (default `50`, configurable per node) before accepting a lease, and reports `disk_free_gb` in its heartbeat so the scheduler can filter on it.
 - Because every node in this cluster has a single root filesystem, no component may assume a separate scratch volume.
 
 ### 1.4 Build Workspace Locking
@@ -83,9 +83,10 @@ Two build strategies are supported per adapter:
      3. deletes files that disappeared from the snapshot, never touching `preserve_paths`,
      4. runs `BuildPlan.compile_cmd` in the workspace (process group isolated, `Pdeathsig=SIGKILL` on Linux) and uploads
         the log to `builds/<repo>/<stream>/<profile>/<node>/<tree>.log`.
-   - LRU: after a build, workspaces under `<repo_id>` are pruned to `max_build_streams` (3 on node-a/node-b, 1 on
-     node-c), least-recently-used first, never the workspace just built. A second, **global** pass enforces
-     `max_total_workspaces` across *all* projects (6 on node-a/node-b, 2 on node-c) so many small projects cannot
+   - LRU: after a build, workspaces under `<repo_id>` are pruned to `max_build_streams` (e.g. 3 on servers, 1 on a
+     small workstation), least-recently-used first, never the workspace just built. A second, **global** pass enforces
+     `max_total_workspaces` across *all* projects (e.g. 6 on servers, 2 on a small
+     workstation) so many small projects cannot
      fill a disk together.
    - **Build fingerprint**: alongside `tree_hash`, the Control Plane derives
      `build_fingerprint = sha256(compile_cmd, env, preserve_paths, build_cores)` and both the worker's
@@ -94,8 +95,8 @@ Two build strategies are supported per adapter:
    - **Excluded generated files** (`exp.yaml: fingerprint.exclude`) are left out of `tree_hash` *and* implicitly
      preserved on the worker, so code generated by `pre_build_cmd` never churns the configure inputs.
    - **Memory-aware parallelism**: adapters emit `-j {JOBS}`. Before compiling, the worker computes
-     `min(build_cores, usable_cpus, usable_mem_mb // 1536)` and rewrites `{JOBS}` (and any literal `-jN`). eva nodes
-     compile at full width; the 16 GiB desktop uses ~3-5 jobs while building ns-3 and never OOMs.
+     `min(build_cores, usable_cpus, usable_mem_mb // 1536)` and rewrites `{JOBS}` (and any literal `-jN`). large nodes
+     compile at full width; memory-constrained nodes fall back to a handful of jobs.
 2. **`builder_distribute`** (Default for `days` Rust release builds):
    - Control Plane selects one high-CPU `stable` worker matching `(os, arch, libc_sig)` to compile once.
    - Worker packages binary output into `artifact_<build_hash>.tar.zst` and uploads to Object Store.
@@ -345,7 +346,7 @@ they must include the `subdir` prefix when the build tree lives in a subdirector
     `ClusterManifest` three ways: env `NSAAS_RANK` / `NSAAS_WORLD_SIZE` / `NSAAS_LISTEN_ADDR` /
     `NSAAS_CONNECT_ADDR` / `NSAAS_PEERS_JSON`, files `{SLOT_DIR}/cluster_manifest.json` + `nsaas_peers.json`, and an
     optional `config_toml` template (`{RANK}`, `{WORLD_SIZE}`, `{LISTEN_ADDR}`, `{PEERS_JSON}`, `{MANIFEST_PATH}`).
-  - Only nodes with a Rust toolchain advertise `days` (node-a / node-b here; `node-c` does not).
+  - Only nodes with the simulator's toolchain advertise it — `simulators` is a hard scheduling filter.
 
 ---
 
@@ -385,7 +386,7 @@ Scheduling is **Control-Plane driven** (centralized matching + worker command po
   for `builder_distribute` — all K nodes share one `env_sig` so one artifact is valid for every rank.
 - **Anti-starvation fabric hold.** If a gang cannot gather K nodes *because single-node work is occupying them* while
   the fabric is physically large enough (`ignore_capacity` pass), that fabric is held for the remainder of the tick and
-  new single-node slots are steered to nodes outside it (e.g. `node-c`). The gang starts as soon as the
+  new single-node slots are steered to nodes outside the fabric. The gang starts as soon as the
   rack nodes drain.
 - **Zero-race port probes.** The worker resolves `required_fabric` to its own fabric IP, probes `ports_needed` ports
   and registers them in an in-memory `reservedPorts` map (owner = lease id). Each probe listener is closed
@@ -441,11 +442,11 @@ Scheduling is **Control-Plane driven** (centralized matching + worker command po
 ## 7. Multi-Machine Development & Safe Deployment
 
 - **Cluster Enrollment**:
-  - `nsaas join --control http://node-a:8080 --token <tok> --role dev` (writes `~/.nsaas/config.yaml`).
+  - `nsaas join --control http://<control-host>:8080 --token <tok> --role dev` (writes `~/.nsaas/config.yaml`).
   - `nsaas join --control ... --role dev,worker --tier stable --fabric rack-lan=198.51.100.11 --reserve-cpu 2 --reserve-mem 4G` (installs user-level `systemd` or `launchd` service).
 - **Ephemeral Control**:
   - `nsaas worker pause` / `nsaas worker resume` (local worker drains active tasks and stops accepting new leases).
-- **Shared source of truth**: the internal bare repo on `node-a` (`~/repos/nsaas.git`) is `origin` for every seat;
+- **Shared source of truth**: the internal bare repo on the control host (`~/repos/nsaas.git`) is `origin` for every seat;
   GitHub remains a secondary remote. Each seat pushes/pulls like a normal Git checkout and deploys from its own HEAD.
 - **Safe Framework Deployment (`nsaas cluster deploy`)**:
   1. Queries `GET /api/v1/cluster/version` on Control Plane.
@@ -513,13 +514,13 @@ Scheduling is **Control-Plane driven** (centralized matching + worker command po
 
 ## 8. Milestone Roadmap
 
-- **Phase 0 (Cluster Probe & Repo Bootstrap)**: Read-only SSH hardware/OS/glibc/toolchain/fabric probe across workspace host, `node-a`, `node-b`, `node-c`; initialize monorepo & `cluster.yaml`.
+- **Phase 0 (Cluster Probe & Repo Bootstrap)**: Read-only SSH hardware/OS/glibc/toolchain/fabric probe across the initial machines; initialize monorepo & `cluster.yaml`.
 - **Milestone 1 (Core Skeleton + `mock` E2E)**: Control Plane FastAPI + SQLite WAL + Object Store + Go Worker + `nsaas` CLI + `mock` adapter. Prove multi-machine execution, memory-aware scheduling, `pause/resume`, and result collection across all real nodes.
 - **Milestone 2 (Codebase → Build → Run Pipeline)**: Source snapshot hashing, `stream_key` LRU incremental build workspaces with `flock`, `run_hash` cache dedup, `ns3` and `htsim` adapters.
 - **Milestone 3 (Gang Scheduling & `days`)**: Atomic multi-node lease reservation, dynamic port probing, `ClusterManifest`, `ABORT_GANG` linked-fate cleanup, `builder_distribute` strategy, and `days` adapter.
-- **Milestone 4 (Polish & Observability)**: `nsaas cluster deploy` with Git fast-forward guard, `nsaas join` auto-service installer, lightweight Web Dashboard on `node-a`, Parquet/CSV metric aggregation.
+- **Milestone 4 (Polish & Observability)**: `nsaas cluster deploy` with Git fast-forward guard, `nsaas join` auto-service installer, lightweight Web Dashboard on the control host, Parquet/CSV metric aggregation.
 - **Milestone 5A (Project isolation & onboarding)**: content-independent `repo_id`, declarative `build`/`run`/
-  `metrics_extract` hooks, per-project fingerprint excludes, first real external project (example ns-3/CCL).
+  `metrics_extract` hooks, per-project fingerprint excludes, first real external ns-3/CCL project.
 - **Milestone 5A.1 (Audit fixes)**: `build_fingerprint` in the worker marker and `build_hash`, generic snapshot
   excludes, non-destructive worker-config merge, `setup_cmd`/`teardown_cmd` timeouts and abort semantics.
 - **Milestone 5B (Multi-seat collaboration)**: shared internal Git origin, `nsaas ls` / `nsaas doctor`, Go-less

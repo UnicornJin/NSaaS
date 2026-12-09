@@ -11,11 +11,11 @@ plus a `mock` workload) across a heterogeneous Tailscale cluster.
 - **CLI** (`nsaas`): submit / watch / logs / pull / gc / join / cluster deploy.
 
 ```
-workspace host (dev, ephemeral) ──Tailscale──┐
-                                         │
-node-a  (control + worker, stable) ─────┤   rack-lan 198.51.100.0/24 (100 GbE)
-node-b  (worker, stable) ───────────────┘   node-a ↔ node-b only
-node-c (worker, stable, tailscale only)
+dev seat (laptop/desktop, ephemeral) ──overlay──┐
+                                                │
+control host (control + worker, stable) ────────┤   rack-lan: low-latency L2 between
+worker node  (worker, stable) ──────────────────┘   the two fabric-attached nodes only
+worker node  (worker, stable, overlay only)
 ```
 
 ---
@@ -39,12 +39,12 @@ uv run nsaas --help
 
 ```sh
 # dev-only client
-uv run nsaas join --control http://node-a:8080 --token "$NSAAS_TOKEN" --role dev
+uv run nsaas join --control http://<control-host>:8080 --token "$NSAAS_TOKEN" --role dev
 
 # compute node: probes os/arch/libc, writes ~/.local/nsaas/worker.yaml,
 # downloads the matching worker binary from the control plane and installs
 # systemd --user (Linux) or launchd (macOS)
-uv run nsaas join --control http://node-a:8080 --token "$NSAAS_TOKEN" \
+uv run nsaas join --control http://<control-host>:8080 --token "$NSAAS_TOKEN" \
   --role dev,worker --tier ephemeral \
   --fabric tailscale=192.0.2.13 \
   --simulators mock --reserve-cpu 2 --reserve-mem 4096 \
@@ -64,13 +64,13 @@ Every node can own a checkout and submit as a different `origin_host`. The inter
 repository on the control host is the shared `origin`; GitHub stays as a secondary remote.
 
 ```sh
-git clone dev@node-a:repos/nsaas.git ~/nsaas
+git clone dev@<control-host>:repos/nsaas.git ~/nsaas
 cd ~/nsaas && uv tool install --editable .      # `nsaas` lands in ~/.local/bin
 nsaas join --control http://<control>:8080 --token "$NSAAS_TOKEN" --role dev
 nsaas doctor                                    # config / auth / git sync / disk / worker
 
 nsaas ls --mine                                 # my experiments + progress
-nsaas ls --host node-b --status RUNNING        # what another seat is running
+nsaas ls --host <worker-node> --status RUNNING        # what another seat is running
 ```
 
 ## 3. Run an experiment
@@ -109,7 +109,7 @@ Projects live outside this repo. Install the CLI once, then work from the projec
 ```sh
 uv tool install --editable ~/nsaas     # `nsaas` on PATH for every directory
 
-cd ~/projects/example-ns3-ccl
+cd ~/projects/ns3-ccl
 nsaas submit nsaas_ccl_exp.yaml        # repo: "." is resolved against cwd
 nsaas logs <slot_id> -f
 nsaas pull <exp_id> -o /tmp/ccl_results
@@ -163,12 +163,12 @@ commit, or when the working tree is dirty (override with `--force` / `--allow-di
 When `worker/` is unchanged **and** both binaries are already published, the Go build and the
 worker roll are skipped: only the control plane is synced and restarted. That makes
 `control_plane/` / `adapters/` / `cli/` changes deployable from seats without a Go toolchain
-(this repo's Ubuntu seat is one). `--rebuild-worker` forces the full path, `--dry-run` prints
+(a Python-only seat is enough). `--rebuild-worker` forces the full path, `--dry-run` prints
 the rebuild decision without touching the cluster.
 
 ## 5. Dashboard
 
-Open `http://node-a:8080/` in a browser and paste the cluster bearer token (kept in
+Open `http://<control-host>:8080/` in a browser and paste the cluster bearer token (kept in
 `localStorage`). It refreshes every 3 s and shows node capacity, experiment progress and a
 per-slot live log view. The page is read-only and needs no build tooling.
 
@@ -190,7 +190,7 @@ control_plane/   FastAPI app, SQLite WAL, scheduler, GC, log spool, web/index.ht
 adapters/        mock, cmake, ns3, htsim, days  (BuildPlan/RunPlan + metric parsing)
 cli/             Typer CLI, join/deploy helpers
 worker/          Go worker (executor, builder, artifact cache, log streaming, GC)
-docs/            cluster probe report and raw evidence
+docs/            probe template, multi-seat guide (private reports stay untracked)
 examples/        mock/cmake/ns3/htsim/days experiment specs and fixtures
 scripts/         deploy wrapper (forwards to `nsaas cluster deploy`)
 tests/           pytest suite for the control plane + adapters
@@ -211,8 +211,7 @@ tests/           pytest suite for the control plane + adapters
 | :--- | :--- |
 | [`AGENTS.md`](AGENTS.md) | Coding-agent rules: reading order, architectural invariants, verification. |
 | [`ARCHITECTURE.md`](ARCHITECTURE.md) | Domain model, SQLite schema, adapter contract, gang protocol, wire API, deploy/GC semantics. |
-| [`PROGRESS.md`](PROGRESS.md) | Current phase, cluster inventory, decision log, per-milestone results and next task. |
-| [`docs/cluster_probe.md`](docs/cluster_probe.md) | Hardware / OS / glibc / fabric probe of every node (source of truth for capacity). |
+| [`PROGRESS.md`](PROGRESS.md) | Current phase, decision log, per-milestone results and next task. |
+| [`docs/cluster_probe.example.md`](docs/cluster_probe.example.md) | What to record when probing a deployment (machine-specific reports stay private). |
 | [`docs/multi_seat.md`](docs/multi_seat.md) | Multi-seat quickstart: internal Git origin, `nsaas ls` / `nsaas doctor`, Go-less deploy. |
-| [`docs/cluster_probe_raw.txt`](docs/cluster_probe_raw.txt) | Raw probe output kept for audit. |
 | [`examples/`](examples/) | Reference `exp.yaml` fixtures (`mock`, `cmake`, `htsim`, `days` gangs). |

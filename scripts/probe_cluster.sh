@@ -3,7 +3,10 @@
 # NSaaS Phase 0 — cluster environment probe (STRICTLY READ-ONLY)
 #
 # Collects hardware, OS/glibc, block devices, toolchain, service-manager and
-# network-fabric facts for the workspace host (local) plus the Tailscale nodes.
+# network-fabric facts for the local machine plus a list of remote hosts.
+#
+# The generated report contains hostnames, addresses and hardware details:
+# treat it as testbed-private and never commit it.
 #
 # READ-ONLY GUARANTEE
 #   No writes on the probed machines: no installs, no mkdir, no config edits,
@@ -13,19 +16,27 @@
 #   the invoking machine.
 #
 # USAGE
-#   sh scripts/probe_cluster.sh                  # probe all hosts
-#   sh scripts/probe_cluster.sh --stdout         # ...and echo the raw report
-#   sh scripts/probe_cluster.sh --remote         # internal: probe this host only
-#   HOSTS="node-a" sh scripts/probe_cluster.sh  # override target list
-#   OUT=/tmp/p.txt sh scripts/probe_cluster.sh   # override output path
+#   HOSTS="worker-1 worker-2" sh scripts/probe_cluster.sh    # probe hosts
+#   HOSTS="worker-1" sh scripts/probe_cluster.sh --stdout    # ...and echo
+#   sh scripts/probe_cluster.sh --remote                     # this host only
+#   OUT=/tmp/p.txt HOSTS=... sh scripts/probe_cluster.sh     # override output
+#
+# HOSTS is mandatory; there is no default target list. The local machine is
+# probed in place. The report contains hostnames/addresses - keep it private.
 # =============================================================================
 set -u
 
 MODE="${1:-all}"
 SELF="$0"
 RAW="${OUT:-docs/cluster_probe_raw.txt}"
-HOSTS="${HOSTS:-node-a node-b node-c}"
-LOCAL_ALIAS="${LOCAL_ALIAS:-dev-seat}"
+HOSTS="${HOSTS:-}"
+LOCAL_ALIAS="${LOCAL_ALIAS:-$(hostname -s 2>/dev/null || uname -n)}"
+
+if [ -z "$HOSTS" ] && [ "$MODE" != "--remote" ]; then
+    echo "probe_cluster.sh: set HOSTS to a space-separated list of remote hosts" >&2
+    echo '  e.g. HOSTS="worker-1 worker-2" sh scripts/probe_cluster.sh' >&2
+    exit 2
+fi
 SSH_OPTS="-o BatchMode=yes -o ConnectTimeout=8 -o StrictHostKeyChecking=accept-new -o LogLevel=ERROR"
 
 clean()   { printf '%s' "$1" | tr '\n\t' '  ' | sed 's/  */ /g; s/^ //; s/ $//'; }

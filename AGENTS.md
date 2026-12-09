@@ -13,11 +13,13 @@ Before modifying any code or running commands, always read:
 - **Process Group Isolation**: Every child build or simulation process launched by the Go Worker MUST run in its own OS process group (`Setpgid: true`). Cancellation, timeout, or `ABORT_GANG` MUST kill the entire process group (`-pgid`) so no zombie processes or leaked ports remain.
 - **Strict Stream Isolation**: Worker incremental build workspaces MUST be keyed by `(repo_id, stream_key, build_profile)` and protected by an OS-level `flock(2)` advisory lock so concurrent development from multiple machines/AI accounts never causes build thrashing or race conditions. Take the lock via `golang.org/x/sys/unix.Flock` in the Go Worker — never shell out to the external `flock(1)` command (absent on macOS, present on Linux).
 - **Role & Tier Enforcement**:
-  - `tier=ephemeral` workers (e.g., laptops, workspace host) MUST NEVER be scheduled into multi-node Gang tasks (`gang_size > 1`).
+  - `tier=ephemeral` workers (e.g., laptops, workstations) MUST NEVER be scheduled into multi-node Gang tasks (`gang_size > 1`).
   - `gang_size > 1` tasks MUST only be co-scheduled onto `tier=stable` nodes sharing the required `fabric` tag. Fabric membership is the sole authority for gang placement; `tier=stable` alone is insufficient.
-  - Keep the gang protocol generic over $K \ge 2$. The current cluster tops out at $K = 2$ (`rack-lan` = `node-a` + `node-b`), but neither the scheduler nor `ClusterManifest` may hardcode 2.
-- **Fabric Advertising**: Workers must not advertise an interface they cannot actually reach peers on. `node-c` advertises **only `tailscale`** (it is not L2-adjacent to the eva rack). `node-a`/`node-b` advertise `rack-lan` (`198.51.100.0/24`) and `tailscale`. `198.51.100.0/24` on `node-a` is dangling and MUST NEVER be advertised.
-- **Disk Watermarks**: The Control Plane Object Store lives at `~/.local/nsaas/store` on `node-a` and MUST refuse writes (HTTP 507) below a 50 GB free-space floor. Every Worker MUST refuse leases below its configured `disk_floor_gb`. No component may assume a separate scratch disk — every node in this cluster has a single root filesystem.
+  - Keep the gang protocol generic over $K \ge 2$. The reference deployment happens to top out at $K = 2$, but neither the scheduler nor `ClusterManifest` may hardcode 2.
+- **Fabric Advertising**: Workers must not advertise an interface they cannot actually reach peers on. A node that is
+  not L2-adjacent to the fast fabric advertises **only the overlay** (`tailscale`); nodes that share an L2 segment may
+  advertise that named fabric (e.g. `rack-lan`). Never advertise a dangling or unpeered interface.
+- **Disk Watermarks**: The Control Plane Object Store lives at `~/.local/nsaas/store` on the control host and MUST refuse writes (HTTP 507) below a 50 GB free-space floor. Every Worker MUST refuse leases below its configured `disk_floor_gb`. No component may assume a separate scratch disk — assume a single root filesystem.
 - **Safe Multi-Machine Deployment**: `nsaas cluster deploy` MUST verify via `/api/v1/cluster/version` that the current Git `HEAD` is a fast-forward descendant of the currently deployed commit before pushing binaries or restarting services (unless `--force` is explicitly passed by a human).
 - **No Destructive Remote Actions**: Never run `rm -rf` on user directories outside dedicated `~/.local/nsaas` / configured NSaaS storage roots. Never touch system-wide `systemd` unless explicitly instructed; prefer `systemd --user` (Linux) and `launchd` (macOS).
 

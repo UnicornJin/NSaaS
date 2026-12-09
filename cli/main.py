@@ -616,7 +616,7 @@ def gc_cmd(
 
 @app.command("join")
 def join_cmd(
-    control: str = typer.Option(..., "--control", help="http://node-a:8080"),
+    control: str = typer.Option(..., "--control", help="http://<control-host>:8080"),
     token: str = typer.Option(..., "--token"),
     role: str = typer.Option("dev", "--role", help="dev or dev,worker"),
     tier: str = typer.Option("ephemeral", "--tier", help="stable|ephemeral"),
@@ -721,7 +721,10 @@ def cluster_deploy_cmd(
     force: bool = typer.Option(False, "--force", help="skip the fast-forward guard"),
     allow_dirty: bool = typer.Option(False, "--allow-dirty", help="allow uncommitted changes"),
     drain_timeout: float = typer.Option(30.0, "--drain-timeout"),
-    control_host: str = typer.Option("node-a", "--control-host"),
+    control_host: str = typer.Option(
+        os.environ.get("NSAAS_CONTROL_HOST", "control-host"), "--control-host",
+        help="SSH host of the control plane (env NSAAS_CONTROL_HOST)",
+    ),
     remote_dir: str = typer.Option("nsaas", "--remote-dir"),
     dry_run: bool = typer.Option(False, "--dry-run", help="run the guards and print the plan"),
     repo_root: Path = typer.Option(None, "--repo-root", help="git worktree to deploy (default: this checkout)"),

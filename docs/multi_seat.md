@@ -6,11 +6,11 @@ different `origin_host`.
 
 ## Source of truth
 
-The internal bare repository on `node-a` (`~/repos/nsaas.git`) is the shared
+The internal bare repository on the control host (`~/repos/nsaas.git`) is the shared
 `origin`. GitHub remains a secondary remote named `github`.
 
 ```
-git clone dev@node-a:repos/nsaas.git ~/nsaas
+git clone dev@<control-host>:repos/nsaas.git ~/nsaas
 cd ~/nsaas && uv tool install --editable .   # puts nsaas in ~/.local/bin
 nsaas join --control http://<control>:8080 --token <token> --role dev
 nsaas doctor
@@ -32,7 +32,7 @@ PATH="$HOME/.local/bin:$PATH"` or call `~/.local/bin/nsaas` directly.
 ## Daily commands
 
 - `nsaas ls --mine` — my experiments, with `done/cached/fail/total` progress.
-- `nsaas ls --host node-b --status RUNNING` — what other seats are running.
+- `nsaas ls --host <worker-node> --status RUNNING` — what other seats are running.
 - `nsaas doctor` — config, control plane auth, git sync, disk, worker service.
 
 ## Deploying from any seat
@@ -46,8 +46,8 @@ decision without touching the cluster.
 
 Deploy-time behaviour worth knowing:
 
-- `node-a` is both the control host and a seat. `rsync` skips `.git`, so the
-  deploy resets `~/nsaas` on `node-a` to the deployed commit; otherwise that
+- The control host is also a seat. `rsync` skips `.git`, so the deploy resets
+  its `~/nsaas` to the deployed commit; otherwise that
   checkout would look permanently dirty.
 - `nsaas cluster deploy` rewrites `nsaas-control.service`
   (`--timeout-graceful-shutdown 5`) and merges worker policy keys

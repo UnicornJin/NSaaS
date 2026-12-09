@@ -150,7 +150,7 @@ def test_heartbeat_returns_commands_and_rejects_unknown(client: TestClient) -> N
             "os": "linux",
             "arch": "amd64",
             "libc_sig": "glibc-2.35",
-            "fabrics": {"tailscale": "100.0.0.2"},
+            "fabrics": {"tailscale": "198.51.100.52"},
             "simulators": ["mock"],
             "cpu_total": 8,
             "mem_total_mb": 8192,

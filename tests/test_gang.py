@@ -17,8 +17,8 @@ from tests.conftest import (
 )
 
 TREE = "a" * 64
-RACK = {"rack-lan": "198.51.100.1", "tailscale": "100.0.0.1"}
-RACK2 = {"rack-lan": "198.51.100.2", "tailscale": "100.0.0.2"}
+RACK = {"rack-lan": "198.51.100.1", "tailscale": "198.51.100.51"}
+RACK2 = {"rack-lan": "198.51.100.2", "tailscale": "198.51.100.52"}
 
 
 def days_params(**overrides: object) -> dict:
@@ -202,12 +202,12 @@ def test_builder_offline_resets_artifact(service: ClusterService, db: Database, 
 # ---------------------------------------------------------------------------
 # gang filtering & anti-starvation
 # ---------------------------------------------------------------------------
-def test_gang_excludes_node-c_and_ephemeral(service: ClusterService, db: Database, clock: FakeClock) -> None:
+def test_gang_excludes_overlay_only_and_ephemeral(service: ClusterService, db: Database, clock: FakeClock) -> None:
     create_snapshot(db, TREE)
     service.register(node_register("node-a", fabrics=RACK, simulators=["mock", "days"]))
     service.register(node_register("node-b", fabrics=RACK2, simulators=["mock", "days"]))
     service.register(
-        node_register("node-c", fabrics={"tailscale": "100.0.0.3"}, simulators=["mock", "days"])
+        node_register("node-c", fabrics={"tailscale": "198.51.100.53"}, simulators=["mock", "days"])
     )
     service.register(node_register("dev-seat", tier="ephemeral", fabrics=RACK, simulators=["mock", "days"]))
 
@@ -230,7 +230,7 @@ def test_fabric_hold_steers_single_tasks_away(service: ClusterService, db: Datab
     service.register(node_register("node-a", cpu_total=2, fabrics=RACK, simulators=["mock", "days"]))
     service.register(node_register("node-b", cpu_total=2, fabrics=RACK2, simulators=["mock", "days"]))
     service.register(
-        node_register("node-c", cpu_total=16, mem_total_mb=32000, fabrics={"tailscale": "100.0.0.3"})
+        node_register("node-c", cpu_total=16, mem_total_mb=32000, fabrics={"tailscale": "198.51.100.53"})
     )
 
     # Simulate the two rack nodes being full: no allocatable CPU/memory.

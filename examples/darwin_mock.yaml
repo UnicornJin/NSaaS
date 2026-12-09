@@ -1,6 +1,6 @@
-# Milestone 4 acceptance: a mock task pinned to darwin so only the workspace host
-# (ephemeral, darwin/arm64) is eligible.
-#   nsaas submit examples/mac_mock.yaml
+# Milestone 4 acceptance: a mock task pinned to darwin so only an ephemeral
+# macOS (darwin/arm64) seat is eligible.
+#   nsaas submit examples/darwin_mock.yaml
 name: m4-darwin-smoke
 sim_type: mock
 seed: 21

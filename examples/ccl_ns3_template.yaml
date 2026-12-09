@@ -1,7 +1,7 @@
-# NSaaS × example-ns3-ccl — microbenchmark sweep.
+# NSaaS × ns-3 CCL microbenchmark — project-owned experiment template.
 #
 # Run this from inside the project checkout (repo: "." resolves against cwd):
-#   cd ~/projects/example-ns3-ccl
+#   cd ~/projects/ns3-ccl
 #   nsaas submit nsaas_ccl_exp.yaml
 #
 # Everything project-specific lives here: NSaaS never hardcodes ns-3/CCL paths.

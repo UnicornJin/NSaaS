@@ -120,7 +120,7 @@ def test_metrics_extracted_from_result_archive(
 
 def test_scheduler_prefers_idle_nodes(service: ClusterService, db: Database, clock: FakeClock) -> None:
     for name, cores in (("node-a", 32), ("node-b", 32), ("node-c", 20)):
-        service.register(node_register(name, cpu_total=cores, fabrics={"tailscale": "100.0.0.1"}))
+        service.register(node_register(name, cpu_total=cores, fabrics={"tailscale": "198.51.100.51"}))
     ids = [create_experiment(db, clock, name=f"g{i}")[1] for i in range(3)]
 
     service.tick()
@@ -166,7 +166,7 @@ def test_gang_requires_stable_tier_and_shared_fabric(
     service: ClusterService, db: Database, clock: FakeClock
 ) -> None:
     service.register(node_register("ephemeral-1", tier="ephemeral"))
-    service.register(node_register("no-fabric", fabrics={"tailscale": "100.0.0.9"}))
+    service.register(node_register("no-fabric", fabrics={"tailscale": "198.51.100.59"}))
     service.register(node_register("stable-1", fabrics={"rack-lan": "198.51.100.1"}))
     _, group_id = create_experiment(db, clock, name="gang", gang_size=2, fabric="rack-lan")
 

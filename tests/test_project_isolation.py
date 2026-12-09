@@ -61,7 +61,7 @@ def test_spec_merges_declarative_blocks_into_params() -> None:
 name: ccl
 sim_type: ns3
 repo: ../example
-repo_id: cs5229
+repo_id: demo-project
 build:
   subdir: ns-3-dev
   configure_cmd: ["./ns3", "configure"]
@@ -77,7 +77,7 @@ tasks:
   - { tag: t1, algo: ring }
 """
     )
-    assert spec.repo_id == "cs5229"
+    assert spec.repo_id == "demo-project"
     params = spec.expand()[0]
     assert params["subdir"] == "ns-3-dev"
     assert params["build_cmd"] == ["./ns3", "build", "-j", "{JOBS}"]

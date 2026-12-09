@@ -61,3 +61,10 @@ scratch/
 
 # Go build artifacts inside the module dir
 /worker/worker
+
+# ---- testbed-private operational data (never publish) ----
+docs/private/
+docs/cluster_probe.md
+docs/cluster_probe_raw.txt
+cluster.yaml
+.public-denylist
