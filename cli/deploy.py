@@ -212,6 +212,12 @@ def update_control_plane(
 export PATH="$HOME/.local/bin:$PATH"
 cd "$HOME/{remote_dir}"
 uv sync --python 3.12 --quiet
+# The deploy target is also a dev checkout on some seats; rsync skips .git, so
+# keep its index in step with what we just pushed or it looks permanently dirty.
+if git -C "$HOME/{remote_dir}" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  git -C "$HOME/{remote_dir}" fetch -q origin main >/dev/null 2>&1 || true
+  git -C "$HOME/{remote_dir}" reset -q --hard "{commit}" >/dev/null 2>&1 || true
+fi
 mkdir -p "$HOME/.config/nsaas" "$HOME/.local/nsaas/store"
 cat > "$HOME/.config/nsaas/control.env" <<ENV
 NSAAS_DATA_DIR=$HOME/.local/nsaas
