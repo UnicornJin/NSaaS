@@ -8,7 +8,7 @@ NSaaS separates **machine identity** from **functional roles**. Any machine in t
 | Role | Cardinality | Description |
 | :--- | :--- | :--- |
 | `control` | 1 (always-on) | Runs Gateway API (FastAPI), SQLite WAL state store, Gang Scheduler, Object Store. Default host: `node-a`. |
-| `dev` | N (any OS) | Runs `nsaas` CLI. Can submit source snapshots, monitor logs, pull results, and deploy framework updates. May sleep/disconnect freely. |
+| `dev` | N (any OS) | Runs `nsaas` CLI. Can submit source snapshots, monitor logs, pull results, and deploy framework updates. May sleep/disconnect freely. Every node in this cluster is also a `dev` seat (own checkout + `~/.nsaas/config.yaml`), and experiments record the submitting seat as `origin_host`. |
 | `worker` | N (Linux/macOS) | Runs `nsaas-worker` (Go static binary). Reports hardware metrics, executes builds, and runs simulation slots. |
 
 Workers are further classified by **`tier`**:
@@ -356,6 +356,11 @@ Scheduling is **Control-Plane driven** (centralized matching + worker command po
 ### 5.1 Worker Registration & Heartbeat
 - Every 5 seconds, Worker sends `POST /api/v1/workers/heartbeat` containing live `cpu_free`, `mem_free_mb`, `disk_free_gb`, active `slot_ids`, and `status` (`ONLINE` / `PAUSED`).
 - Control Plane marks a worker `OFFLINE` if no heartbeat is received for **20 seconds** (`HEARTBEAT_TIMEOUT`).
+- **Startup grace**: a freshly started Control Plane ignores stale heartbeats for one full `HEARTBEAT_TIMEOUT`, so a
+  restart cannot mistake its own downtime for a cluster-wide outage and requeue every running experiment.
+- **Shutdown**: the control unit runs uvicorn with `--timeout-graceful-shutdown 5`; worker long-polls cannot keep the
+  old process (and its scheduler tick) alive past the reconnect window. The unit is written by `nsaas cluster deploy`
+  so every seat converges on it.
 
 ### 5.2 Atomic Lease Reservation (for both `gang_size = 1` and `gang_size > 1`)
 1. Scheduler picks highest-priority `PENDING` `TaskGroup`.
@@ -364,7 +369,10 @@ Scheduling is **Control-Plane driven** (centralized matching + worker command po
 3. Transitions `TaskGroup` to `LEASING` and issues `RESERVE_LEASE` commands (with TTL = 30s and `ports_needed`) to the $K$ selected workers.
 4. Each worker locks local CPU/mem budget, binds/probes $P$ free TCP ports on its `required_fabric` IP (or loopback if $K=1$), and responds `LEASE_ACK(lease_id, ports)`.
 5. **All-or-Nothing Commit**:
-   - If all $K$ workers `ACK` within timeout: Control Plane builds `ClusterManifest` (`[{rank, node_id, ip, ports}, ...]`), calls `adapter.materialize_slot()` for each rank, transitions `TaskGroup` to `RUNNING`, and sends `START_SLOT(lease_id, build_plan, run_plan)` to all $K$ workers.
+   - If all $K$ workers `ACK` within timeout: Control Plane builds `ClusterManifest` (`[{rank, node_id, ip, ports}, ...]`), calls `adapter.materialize_slot()` for each rank, and sends `START_SLOT(lease_id, build_plan, run_plan)` to all $K$ workers.
+   - The `LEASING -> RUNNING` transition is a **compare-and-set** on `task_groups.status`; the first writer (ack handler
+     or scheduler tick) wins and only it enqueues `START_SLOT`. Without this, concurrent rank acks start every rank twice
+     and the duplicate rank-0 fails `bind` on the already-allocated port.
    - If any worker rejects or times out: Control Plane sends `RELEASE_LEASE` to all reserved workers and reverts `TaskGroup` to `PENDING`.
 
 **Gang size generality.** The protocol above is written for arbitrary $K \ge 2$: selection produces a $K$-element node list, the commit is all-or-nothing across exactly those $K$ workers, and `ClusterManifest` carries $K$ rank entries. The *current physical cluster* can only satisfy **$K = 2$** (only `node-a` + `node-b` share `rack-lan`); the scheduler and manifest code MUST NOT hardcode 2. Milestone 1 exercises the $K = 1$ path end-to-end and ships the $K \ge 2$ selection/commit logic behind the same interface.
@@ -383,6 +391,8 @@ Scheduling is **Control-Plane driven** (centralized matching + worker command po
   and registers them in an in-memory `reservedPorts` map (owner = lease id). Each probe listener is closed
   immediately — keeping it open would let a peer complete a handshake against the probe socket and receive a RST when
   it closes. Ports stay reserved until the slot finishes.
+- **Claim-once start.** `_start_group` performs `UPDATE task_groups SET status='RUNNING' WHERE group_id=? AND
+  status='LEASING'`; only a `rowcount == 1` winner enqueues `START_SLOT`, which makes duplicate acks/tick passes no-ops.
 - **All-or-nothing commit.** K `LEASE_ACK`s inside the TTL → build the `ClusterManifest` ordered by rank
   `0..K-1` (`{rank, node_id, ip, ports}`), call `adapter.materialize_slot` per rank, set `RUNNING`, broadcast
   `START_SLOT`. Any rejection/timeout → `RELEASE_LEASE` to every reserved worker, reservations rolled back, group
@@ -408,7 +418,11 @@ Scheduling is **Control-Plane driven** (centralized matching + worker command po
 
 ### Client & Cluster Management Endpoints
 - `GET  /api/v1/cluster/version` — Returns `{deployed_commit, deployed_at, api_version}` for safe Git fast-forward deploy checks.
-- `GET  /api/v1/cluster/nodes` — List all nodes, tiers, fabrics, live utilization.
+- `GET  /api/v1/cluster/nodes` — List all nodes, tiers, fabrics, live utilization (`nsaas nodes`).
+- `GET  /api/v1/cluster/worker-binaries` — Which `(os, arch)` worker binaries are already published; lets a deploy
+  skip the Go build when `worker/` is unchanged.
+- `GET  /api/v1/experiments?limit=N` — Recent experiments with `origin_host`, `stream_key`, `status` and group
+  progress counts; `nsaas ls` filters this client-side (`--mine/--host/--sim/--status`).
 - `POST /api/v1/snapshots/check` — `{tree_hash}` → `{exists, object_path, snapshot}` dedup probe.
 - `POST /api/v1/snapshots` — streamed `snapshots/<tree_hash>.tar.zst` upload with provenance query params
   (`repo_id`, `sim_type`, `stream_key`, `origin_host`, `origin_path`, `git_branch`, `git_commit`); idempotent.
@@ -431,11 +445,18 @@ Scheduling is **Control-Plane driven** (centralized matching + worker command po
   - `nsaas join --control ... --role dev,worker --tier stable --fabric rack-lan=198.51.100.11 --reserve-cpu 2 --reserve-mem 4G` (installs user-level `systemd` or `launchd` service).
 - **Ephemeral Control**:
   - `nsaas worker pause` / `nsaas worker resume` (local worker drains active tasks and stops accepting new leases).
+- **Shared source of truth**: the internal bare repo on `node-a` (`~/repos/nsaas.git`) is `origin` for every seat;
+  GitHub remains a secondary remote. Each seat pushes/pulls like a normal Git checkout and deploys from its own HEAD.
 - **Safe Framework Deployment (`nsaas cluster deploy`)**:
   1. Queries `GET /api/v1/cluster/version` on Control Plane.
-  2. Runs `git merge-base --is-ancestor <deployed_commit> HEAD` locally. Aborts if local repo is behind or diverged (prevents multi-account accidental rollback).
-  3. Cross-compiles `worker/` Go binaries for all registered `(os, arch)` targets.
-  4. Pushes updates over Tailscale SSH to `node-a` (Control Plane) and registered workers, restarts user services, and verifies `/healthz` + heartbeat recovery.
+  2. Runs `git merge-base --is-ancestor <deployed_commit> HEAD` locally. Aborts if local repo is behind (including a
+     deployed commit that is not fetched yet) or diverged (prevents multi-account accidental rollback).
+  3. `rsync` sources to the control host, reset its checkout to the deployed commit, `uv sync`, rewrite the
+     `nsaas-control.service` unit and restart; wait for `/healthz`.
+  4. Diffs `<deployed_commit>..HEAD -- worker/`. If it changed (or `--rebuild-worker`), cross-compile every registered
+     `(os, arch)` target, upload the binaries and roll the workers. Otherwise reuse the published binaries and leave
+     the workers untouched — a Go-less seat can still ship `control_plane/` / `adapters/` / `cli/` changes.
+  5. Verify every node re-registers (one heartbeat) before reporting success.
 
 ---
 
@@ -443,7 +464,8 @@ Scheduling is **Control-Plane driven** (centralized matching + worker command po
 
 ### Enrollment (`nsaas join`)
 - Probes `os` / `arch` / `libc_sig`, writes `~/.nsaas/config.yaml` (CLI) and
-  `~/.local/nsaas/worker.yaml` (worker), then installs a **user** service:
+  `~/.config/nsaas/worker.yaml` (worker; the legacy `~/.local/nsaas/worker.yaml` is still read by `nsaas doctor`),
+  then installs a **user** service:
   `systemd --user` on Linux, `launchd` (`~/Library/LaunchAgents/com.nsaas.worker.plist`)
   on macOS. `nsaas worker uninstall` removes it.
 - The worker binary is downloaded from the control plane
@@ -453,10 +475,14 @@ Scheduling is **Control-Plane driven** (centralized matching + worker command po
 ### Deployment (`nsaas cluster deploy`)
 1. Guard: `GET /api/v1/cluster/version` → `git merge-base --is-ancestor <deployed> HEAD`
    must succeed; dirty worktrees are refused. `--force` / `--allow-dirty` bypass with warnings.
-2. Cross-compile every registered `(os, arch)` (`CGO_ENABLED=0`) and upload the binaries.
-3. `rsync` sources to the control host, `uv sync`, restart the control plane with the new
-   `NSAAS_DEPLOYED_COMMIT`, wait for `/healthz`.
-4. Rolling workers: `PAUSE` → wait for the local control port to report no running slots
+2. `rsync` sources to the control host (excluding `.git`), reset its checkout to the deployed
+   commit, `uv sync`, rewrite `nsaas-control.service` (`--timeout-graceful-shutdown 5`),
+   restart with the new `NSAAS_DEPLOYED_COMMIT`, wait for `/healthz`.
+3. Decide the worker rebuild from `git diff <deployed>..HEAD -- worker/` plus
+   `GET /api/v1/cluster/worker-binaries`: unchanged + both binaries published → skip steps 4–5 and
+   only the control plane changes. `--rebuild-worker` forces, `--dry-run` prints the decision.
+4. If rebuilding: cross-compile every registered `(os, arch)` (`CGO_ENABLED=0`) and upload the binaries.
+5. Rolling workers: `PAUSE` → wait for the local control port to report no running slots
    (`--drain-timeout`) → push binary → restart service → wait for a fresh heartbeat with the
    expected `agent_version` → `RESUME`. macOS workers are left to `nsaas join`/launchd.
 
@@ -492,3 +518,9 @@ Scheduling is **Control-Plane driven** (centralized matching + worker command po
 - **Milestone 2 (Codebase → Build → Run Pipeline)**: Source snapshot hashing, `stream_key` LRU incremental build workspaces with `flock`, `run_hash` cache dedup, `ns3` and `htsim` adapters.
 - **Milestone 3 (Gang Scheduling & `days`)**: Atomic multi-node lease reservation, dynamic port probing, `ClusterManifest`, `ABORT_GANG` linked-fate cleanup, `builder_distribute` strategy, and `days` adapter.
 - **Milestone 4 (Polish & Observability)**: `nsaas cluster deploy` with Git fast-forward guard, `nsaas join` auto-service installer, lightweight Web Dashboard on `node-a`, Parquet/CSV metric aggregation.
+- **Milestone 5A (Project isolation & onboarding)**: content-independent `repo_id`, declarative `build`/`run`/
+  `metrics_extract` hooks, per-project fingerprint excludes, first real external project (example ns-3/CCL).
+- **Milestone 5A.1 (Audit fixes)**: `build_fingerprint` in the worker marker and `build_hash`, generic snapshot
+  excludes, non-destructive worker-config merge, `setup_cmd`/`teardown_cmd` timeouts and abort semantics.
+- **Milestone 5B (Multi-seat collaboration)**: shared internal Git origin, `nsaas ls` / `nsaas doctor`, Go-less
+  incremental deploy, atomic gang start, CP restart grace, three-seat heterogeneous mixed run.

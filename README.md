@@ -204,3 +204,15 @@ tests/           pytest suite for the control plane + adapters
 | task stuck `PENDING` | `nsaas nodes` for capacity/`disk_floor`; gang jobs need `rack-lan` on `stable` nodes |
 | `507` on upload | object store below the 50 GB floor — run `nsaas gc` |
 | deploy refused | fetch/rebase onto the deployed commit, or `--force` if you really mean it |
+
+## 9. Documentation map
+
+| File | Purpose |
+| :--- | :--- |
+| [`AGENTS.md`](AGENTS.md) | Coding-agent rules: reading order, architectural invariants, verification. |
+| [`ARCHITECTURE.md`](ARCHITECTURE.md) | Domain model, SQLite schema, adapter contract, gang protocol, wire API, deploy/GC semantics. |
+| [`PROGRESS.md`](PROGRESS.md) | Current phase, cluster inventory, decision log, per-milestone results and next task. |
+| [`docs/cluster_probe.md`](docs/cluster_probe.md) | Hardware / OS / glibc / fabric probe of every node (source of truth for capacity). |
+| [`docs/multi_seat.md`](docs/multi_seat.md) | Multi-seat quickstart: internal Git origin, `nsaas ls` / `nsaas doctor`, Go-less deploy. |
+| [`docs/cluster_probe_raw.txt`](docs/cluster_probe_raw.txt) | Raw probe output kept for audit. |
+| [`examples/`](examples/) | Reference `exp.yaml` fixtures (`mock`, `cmake`, `htsim`, `days` gangs). |
