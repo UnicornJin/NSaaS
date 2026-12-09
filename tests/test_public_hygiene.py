@@ -31,8 +31,16 @@ HOME = re.compile(r"(?<![\w./-])/(?:Users|home)/([A-Za-z0-9._-]+)")
 ALLOWED_HOME = {"dev", "user", "runner", "nsaas", "example", "build"}
 # A private key that slipped into the tree.
 PRIVATE_KEY = re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----")
-# Probe reports and handoff logs are machine-specific by nature.
-FORBIDDEN_TRACKED = {"docs/cluster_probe.md", "docs/cluster_probe_raw.txt", "cluster.yaml"}
+# Probe reports and handoff logs are machine-specific by nature. The full
+# architecture spec and the milestone/handoff log are local-only working docs:
+# they remain in git history but must never be tracked again (AGENTS.md §6).
+FORBIDDEN_TRACKED = {
+    "docs/cluster_probe.md",
+    "docs/cluster_probe_raw.txt",
+    "cluster.yaml",
+    "ARCHITECTURE.md",
+    "PROGRESS.md",
+}
 
 TEXT_SUFFIXES = {
     ".md", ".py", ".go", ".sh", ".yaml", ".yml", ".toml", ".txt", ".json",
@@ -122,3 +130,5 @@ def test_docs_keep_private_reports_out_of_git() -> None:
     ignore = (ROOT / ".gitignore").read_text(encoding="utf-8")
     assert "docs/private/" in ignore
     assert "docs/cluster_probe_raw.txt" in ignore
+    assert "/ARCHITECTURE.md" in ignore
+    assert "/PROGRESS.md" in ignore

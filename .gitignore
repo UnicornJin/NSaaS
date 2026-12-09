@@ -62,6 +62,12 @@ scratch/
 # Go build artifacts inside the module dir
 /worker/worker
 
+# ---- local-only working docs (kept on the seat, never published) ----
+# Full design spec and per-seat milestone/handoff log. They stay in git
+# history; `make docs` (scripts/restore_docs.sh) restores them on a new seat.
+/ARCHITECTURE.md
+/PROGRESS.md
+
 # ---- testbed-private operational data (never publish) ----
 docs/private/
 docs/cluster_probe.md

@@ -33,6 +33,7 @@ worker node  (worker, stable, overlay only)
 cd ~/nsaas
 uv sync                 # creates .venv with fastapi, typer, pyarrow, …
 uv run nsaas --help
+make verify             # pytest + ruff + go vet + go test -race
 ```
 
 ## 2. Join a machine (dev or worker)
@@ -192,7 +193,9 @@ cli/             Typer CLI, join/deploy helpers
 worker/          Go worker (executor, builder, artifact cache, log streaming, GC)
 docs/            probe template, multi-seat guide (private reports stay untracked)
 examples/        mock/cmake/ns3/htsim/days experiment specs and fixtures
-scripts/         deploy wrapper (forwards to `nsaas cluster deploy`)
+scripts/         deploy wrapper, local-doc restore
+.opencode/       repo-local agent skill (mirrored into .claude/ and .agents/)
+Makefile         standard commands; `make verify` is the definition of done
 tests/           pytest suite for the control plane + adapters
 ```
 
@@ -207,11 +210,17 @@ tests/           pytest suite for the control plane + adapters
 
 ## 9. Documentation map
 
+This tree is meant to be driven by coding agents: [`AGENTS.md`](AGENTS.md) is the single entry
+point, and a repo-local skill (`.opencode/skills/nsaas/SKILL.md`) carries the standard workflows.
+`ARCHITECTURE.md` and `PROGRESS.md` are **local-only working docs**: deliberately untracked and
+never published, restored on a fresh seat with `make docs`.
+
 | File | Purpose |
 | :--- | :--- |
-| [`AGENTS.md`](AGENTS.md) | Coding-agent rules: reading order, architectural invariants, verification. |
-| [`ARCHITECTURE.md`](ARCHITECTURE.md) | Domain model, SQLite schema, adapter contract, gang protocol, wire API, deploy/GC semantics. |
-| [`PROGRESS.md`](PROGRESS.md) | Current phase, decision log, per-milestone results and next task. |
+| [`AGENTS.md`](AGENTS.md) | Entry point for coding agents: reading order, invariants, commands, change-impact map, handoff protocol. |
+| `.opencode/skills/nsaas/SKILL.md` | Agent skill: submit/monitor/debug/onboard/deploy workflows and an `exp.yaml` reference. Mirrored into `.claude/skills/` and `.agents/skills/`. |
+| `ARCHITECTURE.md` *(local-only)* | Domain model, SQLite schema, adapter contract, gang protocol, wire API, deploy/GC semantics. |
+| `PROGRESS.md` *(local-only)* | Current phase, decision log, per-milestone results and next task; the commit body is the cross-machine handoff. |
 | [`docs/cluster_probe.example.md`](docs/cluster_probe.example.md) | What to record when probing a deployment (machine-specific reports stay private). |
 | [`docs/multi_seat.md`](docs/multi_seat.md) | Multi-seat quickstart: internal Git origin, `nsaas ls` / `nsaas doctor`, Go-less deploy. |
 | [`examples/`](examples/) | Reference `exp.yaml` fixtures (`mock`, `cmake`, `htsim`, `days` gangs). |
