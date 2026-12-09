@@ -761,42 +761,60 @@ def cluster_deploy_cmd(
         nodes = api.nodes()
         targets = sorted({(n["os"], n["arch"]) for n in nodes} | {("linux", "amd64"), ("darwin", "arm64")})
         console.print(f"targets: {', '.join(f'{o}/{a}' for o, a in targets)}; nodes: {len(nodes)}")
+
+        # What changed since the currently deployed commit decides whether the
+        # Go worker has to be rebuilt and rolled.
+        previous = str(version.get("deployed_commit", ""))
         try:
-            deployed_commit = str(version.get("deployed_commit", ""))
-            changed = dep.changed_paths(root, deployed_commit, head)
+            changed = dep.changed_paths(root, previous, head)
+        except dep.DeployError as exc:
+            _fail(exc)
+            return
+
+        if dry_run:
+            try:
+                available = api.worker_binaries()
+            except ApiError:
+                available = []  # CP predates the endpoint; assume a rebuild is due
+            rebuild, reason = dep.should_rebuild_worker(changed, available, force=rebuild_worker)
+            console.print(f"worker rebuild: [bold]{'yes' if rebuild else 'no'}[/bold] ({reason})")
+            console.print("[yellow]dry-run[/yellow]: guards passed; nothing deployed")
+            return
+
+        try:
+            console.print(f"syncing sources to {control_host}:~/{remote_dir}")
+            dep.sync_sources(root, control_host, remote_dir)
+            dep.update_control_plane(control_host, remote_dir, head, cfg.token)
+            health = dep.wait_healthz(control_host)
+            console.print(f"control plane healthy: {health.get('deployed_commit', '')[:7]}")
+        except dep.DeployError as exc:
+            _fail(exc)
+            return
+
+        try:
             available = api.worker_binaries()
-        except (ApiError, dep.DeployError) as exc:
+        except ApiError as exc:
             _fail(exc)
             return
         rebuild, reason = dep.should_rebuild_worker(changed, available, force=rebuild_worker)
         console.print(f"worker rebuild: [bold]{'yes' if rebuild else 'no'}[/bold] ({reason})")
-        if dry_run:
-            console.print("[yellow]dry-run[/yellow]: guards passed; nothing deployed")
-            return
-        dist = root / "dist"
-        binaries: dict[str, Path] = {}
-        built: list[Path] = []
-        if rebuild:
+
+        if not rebuild:
+            console.print("  workers left untouched (control-plane only deploy)")
+            version = api.version()
+            nodes_after = api.nodes()
+        else:
+            dist = root / "dist"
+            binaries: dict[str, Path] = {}
+            built: list[Path] = []
             try:
                 for os_name, arch in targets:
                     console.print(f"building {os_name}/{arch} worker")
                     path = dep.build_worker(root, os_name, arch, dist)
                     binaries[f"{os_name}/{arch}"] = path
                     built.append(path)
-            except dep.DeployError as exc:
-                _fail(exc)
-                return
-
-        try:
-            if built:
                 dep.upload_binaries(cfg.control_url, cfg.token, built)
                 console.print(f"uploaded {len(built)} worker binaries for `nsaas join`")
-            console.print(f"syncing sources to {control_host}:~/{remote_dir}")
-            dep.sync_sources(root, control_host, remote_dir)
-            dep.update_control_plane(control_host, remote_dir, head, cfg.token)
-            health = dep.wait_healthz(control_host)
-            console.print(f"control plane healthy: {health.get('deployed_commit', '')[:7]}")
-            if rebuild:
                 dep.rolling_update(
                     base_url=cfg.control_url,
                     token=cfg.token,
@@ -807,13 +825,11 @@ def cluster_deploy_cmd(
                     log=lambda msg: console.print(f"  {msg}"),
                     reset_worker_config=reset_worker_config,
                 )
-            else:
-                console.print("  workers left untouched (control-plane only deploy)")
-            version = api.version()
-            nodes_after = api.nodes()
-        except dep.DeployError as exc:
-            _fail(exc)
-            return
+                version = api.version()
+                nodes_after = api.nodes()
+            except dep.DeployError as exc:
+                _fail(exc)
+                return
 
     offline = [n["node_id"] for n in nodes_after if n["status"] == "OFFLINE"]
     console.print(
