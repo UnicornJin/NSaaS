@@ -835,7 +835,15 @@ def cluster_deploy_cmd(
                 _fail(exc)
                 return
 
-    offline = [n["node_id"] for n in nodes_after if n["status"] == "OFFLINE"]
+    # Nodes re-register within one heartbeat after a CP restart; give them a
+    # moment before calling the deploy unhealthy.
+    deadline = time.time() + 30
+    while True:
+        offline = [n["node_id"] for n in nodes_after if n["status"] == "OFFLINE"]
+        if not offline or time.time() >= deadline:
+            break
+        time.sleep(2)
+        nodes_after = api.nodes()
     console.print(
         f"[green]deployed {dep.short(head)}[/green]: cluster reports "
         f"{version.get('deployed_commit', '')[:7]}, "
