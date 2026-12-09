@@ -223,7 +223,10 @@ class ClusterService:
             if event.state == "SUCCEEDED":
                 self._maybe_complete_group(group["group_id"], now)
             else:
-                self._abort_group(group, now, status="FAILED", reason=event.message)
+                reason = event.message or (
+                    f"slot {slot['slot_id']} failed (exit {event.exit_code})"
+                )
+                self._abort_group(group, now, status="FAILED", reason=reason)
             return
 
     def _mark_slot_progress(self, slot: Any, event: SlotEvent, group: Any, now: float) -> None:
@@ -821,6 +824,13 @@ class ClusterService:
 
     def _start_group(self, group: Any, slots: list[Any], now: float) -> None:
         group_id = group["group_id"]
+        # Claim LEASING -> RUNNING first: with K >= 2 the rank acks (and the
+        # scheduler tick) arrive concurrently, and each would otherwise enqueue
+        # its own START_SLOT, launching every rank twice on the same port.
+        if not self.db.update_group_if_status(
+            group_id, "LEASING", status="RUNNING", started_at=now, lease_deadline=None
+        ):
+            return
         experiment = self.db.get_experiment(group["exp_id"])
         adapter = get_adapter(experiment["sim_type"])
         params = _unjson(group["params_json"], {})
@@ -881,7 +891,6 @@ class ClusterService:
                 },
                 now,
             )
-        self.db.update_group(group_id, status="RUNNING", started_at=now, lease_deadline=None)
         logger.info("group %s RUNNING on %s", group_id, [s["node_id"] for s in slots])
 
     # =====================================================================

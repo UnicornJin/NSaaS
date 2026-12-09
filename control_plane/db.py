@@ -484,6 +484,21 @@ class Database:
         sets = ", ".join(f"{k}=?" for k in fields)
         self.execute(f"UPDATE task_groups SET {sets} WHERE group_id=?", (*fields.values(), group_id))
 
+    def update_group_if_status(self, group_id: str, expected: str, **fields: Any) -> bool:
+        """Compare-and-set on task_groups.status; True only for the winner.
+
+        Concurrent lease acks (and the scheduler tick) can all observe
+        "all slots RESERVED" and would otherwise start the same gang twice.
+        """
+        sets = ", ".join(f"{k}=?" for k in fields)
+        with self._lock:
+            cur = self._conn.execute(
+                f"UPDATE task_groups SET {sets} WHERE group_id=? AND status=?",
+                (*fields.values(), group_id, expected),
+            )
+            self._conn.commit()
+            return cur.rowcount == 1
+
     def update_slot(self, slot_id: str, **fields: Any) -> None:
         if not fields:
             return

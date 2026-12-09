@@ -8,7 +8,13 @@ import json
 from control_plane.db import Database
 from control_plane.models import BuildEvent, LeaseAck, SlotEvent
 from control_plane.service import ClusterService
-from tests.conftest import FakeClock, create_experiment, create_snapshot, node_register
+from tests.conftest import (
+    FakeClock,
+    commands_of,
+    create_experiment,
+    create_snapshot,
+    node_register,
+)
 
 TREE = "a" * 64
 RACK = {"rack-lan": "198.51.100.1", "tailscale": "100.0.0.1"}
@@ -366,3 +372,29 @@ def test_metrics_merge_when_rank_one_finishes_first(
     metrics = json.loads(group["metrics_json"])
     assert set(metrics["slots"]) == {"0", "1"}
     assert metrics["ok"] is True
+
+
+def test_start_group_is_idempotent_under_racing_acks(
+    service: ClusterService, db: Database, clock: FakeClock
+) -> None:
+    """K>=2 acks (and the scheduler tick) must start each rank exactly once."""
+    for i in range(2):
+        service.register(node_register(f"n{i}", fabrics={"rack-lan": f"10.0.0.{i + 1}"}))
+    exp_id, group_id = create_experiment(db, clock, name="race", gang_size=2, fabric="rack-lan")
+    service.tick()
+    reserves = commands_of(db, "RESERVE_LEASE")
+    assert len(reserves) == 2
+    for reserve in reserves:
+        node = db.slot_by_lease(reserve["lease_id"])["node_id"]
+        service.lease_ack(node, LeaseAck(lease_id=reserve["lease_id"], accepted=True, ports=[1]))
+
+    starts = commands_of(db, "START_SLOT")
+    assert len(starts) == 2, "each rank starts exactly once"
+
+    # A late duplicate (second ack handler or the commit pass) must be a no-op.
+    group = db.get_group(group_id)
+    slots = db.slots_for_group(group_id)
+    service._start_group(group, slots, clock())
+    assert len(commands_of(db, "START_SLOT")) == 2
+    assert not db.update_group_if_status(group_id, "LEASING", status="RUNNING")
+    assert db.get_experiment(exp_id)["status"] == "RUNNING"
