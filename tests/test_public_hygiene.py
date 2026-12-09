@@ -49,9 +49,15 @@ def tracked_files() -> list[str]:
     return [line for line in out.stdout.splitlines() if line.strip()]
 
 
+# This module documents the patterns it forbids, so it is not scanned itself.
+SELF = "tests/test_public_hygiene.py"
+
+
 def text_files() -> list[Path]:
     paths = []
     for rel in tracked_files():
+        if rel == SELF:
+            continue
         path = ROOT / rel
         if path.suffix.lower() in TEXT_SUFFIXES or path.name in {"LICENSE", ".gitignore"}:
             paths.append(path)
