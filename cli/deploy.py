@@ -92,6 +92,35 @@ def guard(
     return warnings
 
 
+def changed_paths(root: Path, deployed: str | None, head: str, scope: str = "worker/") -> list[str]:
+    """Files under ``scope`` that changed between the deployed commit and HEAD."""
+    if not deployed or deployed in {"unknown", "none"} or deployed == head:
+        return []
+    out = subprocess.run(
+        ["git", "diff", "--name-only", f"{deployed}..{head}", "--", scope],
+        cwd=str(root), capture_output=True, text=True, timeout=60,
+    )
+    if out.returncode != 0:
+        return []
+    return [line for line in out.stdout.splitlines() if line.strip()]
+
+
+def should_rebuild_worker(
+    changed: list[str], available: list[dict[str, Any]], force: bool = False
+) -> tuple[bool, str]:
+    """Decide whether a deploy needs Go cross-compilation + a worker roll."""
+    if force:
+        return True, "--rebuild-worker requested"
+    if changed:
+        return True, f"{len(changed)} file(s) changed under worker/"
+    have = {(b.get("os"), b.get("arch")) for b in available}
+    required = {("linux", "amd64"), ("darwin", "arm64")}
+    if required <= have:
+        return False, "worker/ unchanged and both binaries are already published"
+    missing = ", ".join(f"{o}/{a}" for o, a in sorted(required - have))
+    return True, f"published binaries missing ({missing})"
+
+
 def build_worker(root: Path, os_name: str, arch: str, dist: Path) -> Path:
     dist.mkdir(parents=True, exist_ok=True)
     out = dist / f"nsaas-worker-{os_name}-{arch}"

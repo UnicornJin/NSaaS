@@ -36,6 +36,7 @@ from rich.console import Console
 from rich.table import Table
 
 from cli.client import Api, ApiError, Config
+from cli.insight import elapsed_seconds, filter_experiments, progress_counts
 
 app = typer.Typer(
     help="NSaaS — Network Simulator as a Service CLI",
@@ -92,6 +93,118 @@ def nodes_cmd() -> None:
             f"{node['seconds_since_heartbeat']:.0f}s",
         )
     console.print(table)
+
+
+@app.command("ls")
+def ls_cmd(
+    mine: bool = typer.Option(False, "--mine", help="only experiments submitted from this host"),
+    host: str = typer.Option(None, "--host", help="filter by origin_host"),
+    sim: str = typer.Option(None, "--sim", help="filter by sim_type"),
+    status: str = typer.Option(None, "--status", help="filter by experiment status"),
+    limit: int = typer.Option(20, "--limit", min=1, max=500),
+) -> None:
+    """List recent experiments (compact, multi-seat friendly)."""
+    with _api() as api:
+        try:
+            # Fetch a wider window when filtering client-side.
+            fetch = 500 if (mine or host or sim or status) else limit
+            experiments = api.experiments(limit=fetch)
+        except ApiError as exc:
+            _fail(exc)
+            return
+
+    local_host = os.uname().nodename
+    rows = filter_experiments(
+        experiments,
+        mine=local_host if mine else None,
+        host=host,
+        sim=sim,
+        status=status,
+        limit=limit,
+    )
+    table = Table(title=f"NSaaS experiments ({len(rows)})", header_style="bold", padding=(0, 1))
+    for column in ("exp", "name", "sim", "origin", "stream", "status", "progress", "elapsed"):
+        table.add_column(column, no_wrap=True)
+    now = time.time()
+    for exp in rows:
+        counts = progress_counts(exp.get("counts") or {})
+        colour = {
+            "COMPLETED": "green",
+            "FAILED": "red",
+            "RUNNING": "cyan",
+            "CANCELLED": "magenta",
+        }.get(exp.get("status", ""), "yellow")
+        progress = (
+            f"{counts['done']}/{counts['cached']}/{counts['failed']}/{counts['total']}"
+        )
+        table.add_row(
+            exp["exp_id"][-10:],
+            exp.get("name", "")[:28],
+            exp.get("sim_type", ""),
+            exp.get("origin_host") or exp.get("created_by_host") or "-",
+            (exp.get("stream_key") or "")[:26],
+            f"[{colour}]{exp.get('status')}[/{colour}]",
+            progress,
+            _fmt_duration(elapsed_seconds(exp, now)),
+        )
+    console.print(table)
+
+
+@app.command("doctor")
+def doctor_cmd() -> None:
+    """Local self-check: config, control plane, git sync, disk, worker service."""
+    from cli import insight
+    from cli.client import CONFIG_PATH
+    from cli.deploy import repo_root as deploy_root
+    from cli.join import WORKER_CONFIG, detect_os
+
+    cfg = Config.load()
+    report = insight.DoctorReport()
+    report.checks.append(insight.check_config(CONFIG_PATH))
+
+    cp, version = insight.check_control_plane(cfg.control_url, cfg.token)
+    report.checks.append(cp)
+    if version:
+        root = deploy_root()
+        local = insight.git_head(root)
+        deployed = str(version.get("deployed_commit", ""))
+        relation = insight.commit_relation(local, deployed, root)
+        ok = relation in {"same", "ahead"}
+        hint = {"behind": "git pull (this checkout is older)", "diverged": "rebase onto origin/main"}.get(relation, "")
+        report.add(
+            "repo",
+            ok,
+            f"local {(local or '?')[:7]} vs deployed {deployed[:7]} ({relation})",
+            hint,
+        )
+
+    report.checks.append(insight.check_disk(Path.home() / ".local" / "nsaas"))
+    report.checks.append(insight.check_worker(WORKER_CONFIG, detect_os()))
+
+    table = Table(title="nsaas doctor", header_style="bold", padding=(0, 1))
+    table.add_column("check", no_wrap=True)
+    table.add_column("result", no_wrap=True)
+    table.add_column("detail")
+    for check in report.checks:
+        table.add_row(
+            check.name,
+            "[green]ok[/green]" if check.ok else "[red]FAIL[/red]",
+            check.detail + (f"  [dim]({check.hint})[/dim]" if check.hint else ""),
+        )
+    console.print(table)
+    if not report.ok:
+        raise typer.Exit(code=1)
+
+
+def _fmt_duration(seconds: float) -> str:
+    total = int(max(0.0, seconds))
+    if total < 60:
+        return f"{total}s"
+    minutes, sec = divmod(total, 60)
+    if minutes < 60:
+        return f"{minutes}m{sec:02d}s"
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours}h{minutes:02d}m"
 
 
 @app.command("submit")
@@ -611,6 +724,9 @@ def cluster_deploy_cmd(
     reset_worker_config: bool = typer.Option(
         False, "--reset-worker-config", help="overwrite worker.yaml policy keys (default: only add missing ones)"
     ),
+    rebuild_worker: bool = typer.Option(
+        False, "--rebuild-worker", help="force Go cross-compile + worker roll even if worker/ is unchanged"
+    ),
 ) -> None:
     """Guarded rolling deployment of the control plane and all workers."""
     from cli import deploy as dep
@@ -645,37 +761,54 @@ def cluster_deploy_cmd(
         nodes = api.nodes()
         targets = sorted({(n["os"], n["arch"]) for n in nodes} | {("linux", "amd64"), ("darwin", "arm64")})
         console.print(f"targets: {', '.join(f'{o}/{a}' for o, a in targets)}; nodes: {len(nodes)}")
+        try:
+            deployed_commit = str(version.get("deployed_commit", ""))
+            changed = dep.changed_paths(root, deployed_commit, head)
+            available = api.worker_binaries()
+        except (ApiError, dep.DeployError) as exc:
+            _fail(exc)
+            return
+        rebuild, reason = dep.should_rebuild_worker(changed, available, force=rebuild_worker)
+        console.print(f"worker rebuild: [bold]{'yes' if rebuild else 'no'}[/bold] ({reason})")
         if dry_run:
             console.print("[yellow]dry-run[/yellow]: guards passed; nothing deployed")
             return
-
         dist = root / "dist"
         binaries: dict[str, Path] = {}
         built: list[Path] = []
-        for os_name, arch in targets:
-            console.print(f"building {os_name}/{arch} worker")
-            path = dep.build_worker(root, os_name, arch, dist)
-            binaries[f"{os_name}/{arch}"] = path
-            built.append(path)
+        if rebuild:
+            try:
+                for os_name, arch in targets:
+                    console.print(f"building {os_name}/{arch} worker")
+                    path = dep.build_worker(root, os_name, arch, dist)
+                    binaries[f"{os_name}/{arch}"] = path
+                    built.append(path)
+            except dep.DeployError as exc:
+                _fail(exc)
+                return
 
         try:
-            dep.upload_binaries(cfg.control_url, cfg.token, built)
-            console.print(f"uploaded {len(built)} worker binaries for `nsaas join`")
+            if built:
+                dep.upload_binaries(cfg.control_url, cfg.token, built)
+                console.print(f"uploaded {len(built)} worker binaries for `nsaas join`")
             console.print(f"syncing sources to {control_host}:~/{remote_dir}")
             dep.sync_sources(root, control_host, remote_dir)
             dep.update_control_plane(control_host, remote_dir, head, cfg.token)
             health = dep.wait_healthz(control_host)
             console.print(f"control plane healthy: {health.get('deployed_commit', '')[:7]}")
-            dep.rolling_update(
-                base_url=cfg.control_url,
-                token=cfg.token,
-                nodes=nodes,
-                binaries=binaries,
-                drain_timeout=drain_timeout,
-                agent_version=dep.WORKER_VERSION,
-                log=lambda msg: console.print(f"  {msg}"),
-                reset_worker_config=reset_worker_config,
-            )
+            if rebuild:
+                dep.rolling_update(
+                    base_url=cfg.control_url,
+                    token=cfg.token,
+                    nodes=nodes,
+                    binaries=binaries,
+                    drain_timeout=drain_timeout,
+                    agent_version=dep.WORKER_VERSION,
+                    log=lambda msg: console.print(f"  {msg}"),
+                    reset_worker_config=reset_worker_config,
+                )
+            else:
+                console.print("  workers left untouched (control-plane only deploy)")
             version = api.version()
             nodes_after = api.nodes()
         except dep.DeployError as exc:

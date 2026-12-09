@@ -81,6 +81,26 @@ def worker_binary(
     )
 
 
+@router.get("/cluster/worker-binaries")
+def worker_binaries(request: Request) -> list[dict[str, Any]]:
+    """Which (os, arch) worker binaries are already published for `nsaas join`."""
+    store = request.app.state.store
+    out: list[dict[str, Any]] = []
+    for os_name in ("linux", "darwin"):
+        for arch in ("amd64", "arm64"):
+            path = f"binaries/nsaas-worker-{os_name}-{arch}"
+            if store.exists(path):
+                out.append(
+                    {
+                        "os": os_name,
+                        "arch": arch,
+                        "bytes": store.size(path),
+                        "path": path,
+                    }
+                )
+    return out
+
+
 @router.get("/cluster/nodes", response_model=list[NodeInfo])
 def cluster_nodes(request: Request) -> list[NodeInfo]:
     db = request.app.state.db

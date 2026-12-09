@@ -140,6 +140,12 @@ class Api:
             "POST", f"/api/v1/snapshots/{tree_hash}/patch", content=patch
         ).json()
 
+    def experiments(self, limit: int = 20) -> list[dict[str, Any]]:
+        return self.get_json("/api/v1/experiments", params={"limit": max(1, limit)})
+
+    def worker_binaries(self) -> list[dict[str, Any]]:
+        return self.get_json("/api/v1/cluster/worker-binaries")
+
     def experiment(self, exp_id: str) -> dict[str, Any]:
         return self.get_json(f"/api/v1/experiments/{exp_id}")
 
