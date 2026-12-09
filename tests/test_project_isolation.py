@@ -196,7 +196,7 @@ def test_metrics_extract_ignores_missing_patterns(tmp_path: Path) -> None:
 def test_pre_build_command_composes_with_configure(service: ClusterService) -> None:
     params = {
         "subdir": "ns-3",
-        "configure_if": "cmake-cache",
+        "configure_if": "cmake-cache/build.ninja",
         "pre_build_cmd": "mkdir -p .nsaas && echo shim",
         "configure_cmd": ["cmake", "-S", ".", "-B", "cmake-cache", "-Dprotobuf_DIR={WORKSPACE}/.nsaas"],
         "build_cmd": ["cmake", "--build", "cmake-cache", "-j", "{JOBS}"],
