@@ -53,7 +53,25 @@ uv run nsaas join --control http://node-a:8080 --token "$NSAAS_TOKEN" \
 uv run nsaas worker uninstall     # removes the unit/plist
 ```
 
-Config lands in `~/.nsaas/config.yaml` (CLI) and `~/.local/nsaas/worker.yaml` (worker).
+Config lands in `~/.nsaas/config.yaml` (CLI) and `~/.config/nsaas/worker.yaml` (worker; the
+legacy `~/.local/nsaas/worker.yaml` is still recognised). `--role dev` only writes the CLI
+config, so a machine can be a worker *and* an independent dev seat without touching its
+running worker service.
+
+## 2.1 Multi-seat development
+
+Every node can own a checkout and submit as a different `origin_host`. The internal bare
+repository on the control host is the shared `origin`; GitHub stays as a secondary remote.
+
+```sh
+git clone dev@node-a:repos/nsaas.git ~/nsaas
+cd ~/nsaas && uv tool install --editable .      # `nsaas` lands in ~/.local/bin
+nsaas join --control http://<control>:8080 --token "$NSAAS_TOKEN" --role dev
+nsaas doctor                                    # config / auth / git sync / disk / worker
+
+nsaas ls --mine                                 # my experiments + progress
+nsaas ls --host node-b --status RUNNING        # what another seat is running
+```
 
 ## 3. Run an experiment
 
@@ -138,10 +156,15 @@ uv run nsaas cluster deploy            # guarded + rolling
 ```
 
 The deploy refuses to run when the local `HEAD` is **behind or diverged** from the deployed
-commit, or when the working tree is dirty (override with `--force` / `--allow-dirty`). It then
-cross-compiles `linux/amd64` + `darwin/arm64` workers, uploads them for `nsaas join`, syncs
-sources to the control host, restarts the control plane and rolls every Linux worker
-(`PAUSE → drain → push → restart → verify → RESUME`).
+commit, or when the working tree is dirty (override with `--force` / `--allow-dirty`). If
+`worker/` changed it cross-compiles `linux/amd64` + `darwin/arm64` workers, uploads them for
+`nsaas join` and rolls every Linux worker (`PAUSE → drain → push → restart → verify → RESUME`).
+
+When `worker/` is unchanged **and** both binaries are already published, the Go build and the
+worker roll are skipped: only the control plane is synced and restarted. That makes
+`control_plane/` / `adapters/` / `cli/` changes deployable from seats without a Go toolchain
+(this repo's Ubuntu seat is one). `--rebuild-worker` forces the full path, `--dry-run` prints
+the rebuild decision without touching the cluster.
 
 ## 5. Dashboard
 
