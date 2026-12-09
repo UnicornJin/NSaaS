@@ -33,7 +33,9 @@ build:
   pre_build_cmd: |
     set -eu
     mkdir -p .nsaas/protobuf-shim
-    cat > .nsaas/protobuf-shim/protobuf-config.cmake <<'CMAKE'
+    # Write the shim only when its bytes change: CMake lists it as a configure
+    # input, so touching it would force a full re-configure on every build.
+    cat > .nsaas/protobuf-shim/.protobuf-config.cmake.new <<'CMAKE'
     find_path(PROTOBUF_INCLUDE_DIR NAMES google/protobuf/message.h)
     find_library(PROTOBUF_LIBRARY NAMES protobuf)
     set(protobuf_FOUND TRUE)
@@ -44,6 +46,9 @@ build:
         INTERFACE_INCLUDE_DIRECTORIES "${PROTOBUF_INCLUDE_DIR}")
     endif()
     CMAKE
+    if ! cmp -s .nsaas/protobuf-shim/.protobuf-config.cmake.new .nsaas/protobuf-shim/protobuf-config.cmake; then
+      mv .nsaas/protobuf-shim/.protobuf-config.cmake.new .nsaas/protobuf-shim/protobuf-config.cmake
+    fi
     mkdir -p .nsaas/pbgen
     protoc et_def.proto --proto_path extern/graph_frontend/chakra/et_def/ --cpp_out .nsaas/pbgen
     for f in et_def.pb.cc et_def.pb.h; do
@@ -72,6 +77,7 @@ build:
   preserve_paths:
     - extern/network_backend/ns-3/cmake-cache
     - extern/network_backend/ns-3/build
+    - extern/network_backend/ns-3/.lock-ns3_linux_build
 
 run:
   cwd: "{SLOT_DIR}/work/ns3/build/scratch"
