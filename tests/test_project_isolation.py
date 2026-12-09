@@ -191,3 +191,42 @@ def test_metrics_extract_ignores_missing_patterns(tmp_path: Path) -> None:
     )
     assert "x" not in metrics
     assert metrics["ok"] is False
+
+
+def test_pre_build_command_composes_with_configure(service: ClusterService) -> None:
+    params = {
+        "subdir": "ns-3",
+        "configure_if": "cmake-cache",
+        "pre_build_cmd": "mkdir -p .nsaas && echo shim",
+        "configure_cmd": ["cmake", "-S", ".", "-B", "cmake-cache", "-Dprotobuf_DIR={WORKSPACE}/.nsaas"],
+        "build_cmd": ["cmake", "--build", "cmake-cache", "-j", "{JOBS}"],
+        "preserve_paths": ["cmake-cache", "build"],
+    }
+    plan = service._apply_build_overrides(
+        NS3Adapter().make_build_plan(SNAPSHOT, "debug", 4), params
+    )
+    script = plan.compile_cmd[-1]
+    lines = script.splitlines()
+    assert lines[0] == "set -eu"
+    assert lines[1] == "mkdir -p .nsaas && echo shim"       # pre-build first
+    assert lines[2] == "cd ns-3"                            # then the subdir
+    assert "if [ ! -d cmake-cache ]" in script              # configure_if honoured
+    assert "-Dprotobuf_DIR={WORKSPACE}/.nsaas" in script    # worker resolves it
+    assert "-j {JOBS}" in script
+    assert plan.preserve_paths == ["cmake-cache", "build"]
+
+
+def test_setup_and_teardown_hooks_reach_run_plan() -> None:
+    from control_plane.models import SlotContext
+
+    plan = NS3Adapter().materialize_slot(
+        {
+            "target": "scratch/x",
+            "run_setup_cmd": "mkdir -p work",
+            "run_teardown_cmd": "python3 -c 'pass'",
+        },
+        seed=1,
+        slot_ctx=SlotContext(slot_id="s", rank=0, gang_size=1, node_id="n", fabric_ip="198.51.100.1"),
+    )
+    assert plan.setup_cmd == "mkdir -p work"
+    assert plan.teardown_cmd == "python3 -c 'pass'"

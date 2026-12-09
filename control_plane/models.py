@@ -43,6 +43,9 @@ class BuildPlan(BaseModel):
 class RunPlan(BaseModel):
     argv: list[str]
     cwd: str = "{SLOT_DIR}"
+    # Optional shell snippets executed in {SLOT_DIR} around argv.
+    setup_cmd: str | None = None
+    teardown_cmd: str | None = None
     env: dict[str, str] = Field(default_factory=dict)
     files_to_write: dict[str, str] = Field(default_factory=dict)
     collect_globs: list[str] = Field(default_factory=lambda: ["*.json", "*.csv", "stdout.log", "stderr.log"])

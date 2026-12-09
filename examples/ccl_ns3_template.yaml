@@ -1,0 +1,112 @@
+# NSaaS × example-ns3-ccl — microbenchmark sweep.
+#
+# Run this from inside the project checkout (repo: "." resolves against cwd):
+#   cd ~/projects/example-ns3-ccl
+#   nsaas submit nsaas_ccl_exp.yaml
+#
+# Everything project-specific lives here: NSaaS never hardcodes ns-3/CCL paths.
+#   * the ns-3 backend is a *subdirectory* of the repo (build.subdir),
+#   * the distro ships no protobuf CMake config, so pre_build_cmd writes a
+#     minimal one and regenerates et_def.pb.* only when the bytes change,
+#   * the simulator writes ../../scratch/output relative to its cwd, so
+#     run.setup_cmd gives every slot its own topology/output tree.
+name: ccl-microbench
+sim_type: ns3
+repo: .
+repo_id: ns3-ccl-microbench
+build_profile: debug
+seed: 42
+defaults:
+  cores: 1
+  mem_mb: 4096
+  timeout_sec: 5400
+
+build:
+  subdir: extern/network_backend/ns-3
+  configure_if: cmake-cache
+  pre_build_cmd: |
+    set -eu
+    mkdir -p .nsaas/protobuf-shim
+    cat > .nsaas/protobuf-shim/protobuf-config.cmake <<'CMAKE'
+    find_path(PROTOBUF_INCLUDE_DIR NAMES google/protobuf/message.h)
+    find_library(PROTOBUF_LIBRARY NAMES protobuf)
+    set(protobuf_FOUND TRUE)
+    if(NOT TARGET protobuf::libprotobuf)
+      add_library(protobuf::libprotobuf UNKNOWN IMPORTED)
+      set_target_properties(protobuf::libprotobuf PROPERTIES
+        IMPORTED_LOCATION "${PROTOBUF_LIBRARY}"
+        INTERFACE_INCLUDE_DIRECTORIES "${PROTOBUF_INCLUDE_DIR}")
+    endif()
+    CMAKE
+    mkdir -p .nsaas/pbgen
+    protoc et_def.proto --proto_path extern/graph_frontend/chakra/et_def/ --cpp_out .nsaas/pbgen
+    for f in et_def.pb.cc et_def.pb.h; do
+      if ! cmp -s ".nsaas/pbgen/$f" "extern/graph_frontend/chakra/et_def/$f"; then
+        cp ".nsaas/pbgen/$f" "extern/graph_frontend/chakra/et_def/$f"
+      fi
+    done
+  configure_cmd:
+    - cmake
+    - -S .
+    - -B cmake-cache
+    - -G Ninja
+    - -DCMAKE_BUILD_TYPE=Debug
+    - -DNS3_WARNINGS_AS_ERRORS=OFF
+    - -DNS3_MPI=ON
+    - -Dprotobuf_DIR={WORKSPACE}/.nsaas/protobuf-shim
+  build_cmd:
+    - cmake
+    - --build
+    - cmake-cache
+    - --target
+    - scratch_AstraSimNetwork
+    - -j
+    - "{JOBS}"
+  preserve_paths: ["cmake-cache", "build"]
+
+run:
+  cwd: "{SLOT_DIR}/work/ns3/build/scratch"
+  setup_cmd: |
+    set -eu
+    mkdir -p work/ns3/build/scratch work/ns3/scratch/output
+    rm -rf work/ns3/scratch/topology
+    cp -r {WORKSPACE}/extern/network_backend/ns-3/scratch/topology work/ns3/scratch/
+  cmd:
+    - "{WORKSPACE}/extern/network_backend/ns-3/build/scratch/ns3.42-AstraSimNetwork-debug"
+    - "--workload-configuration={WORKSPACE}/inputs/workload/microbenchmark_allreduce/32host_8ring_{param_workload}_1pass/job"
+    - "--workload-name=multiring_8ring_{param_workload}_32nodes"
+    - "--system-configuration={WORKSPACE}/inputs/system/Ring_2D_1_datasplit_1_parallel.json"
+    - "--system-name=ring_2D_1_datasplit_1_parallel"
+    - "--remote-memory-configuration={WORKSPACE}/inputs/remote_memory/analytical/no_memory_expansion.json"
+    - "--network-configuration={WORKSPACE}/extern/network_backend/ns-3/scratch/config/spine_leaf_32_host_10g/config_spine_leaf_4_4_32_{param_network}.txt"
+    - "--network-name=4_4_32_{param_network}"
+    - "--logical-topology-configuration={WORKSPACE}/inputs/network/ns3/sample_32nodes_2D_8x4.json"
+    - "--topology-name=8x4"
+    - "--RngSeed={SEED}"
+    - "--report-record-file={SLOT_DIR}/report.txt"
+    - "--allow-overlapping=true"
+    - "--comm-group-configuration={WORKSPACE}/inputs/comm_group/32host_8ring.json"
+  teardown_cmd: |
+    python3 - <<'PY'
+    import json, re
+    text = open("report.txt").read()
+    cycles = [int(m) for m in re.findall(r"finished, (\d+) cycles", text)]
+    if cycles:
+        lo, hi = min(cycles), max(cycles)
+        json.dump({
+            "npus": len(cycles),
+            "completion_cycles_min": lo,
+            "completion_cycles_max": hi,
+            "completion_cycles_mean": round(sum(cycles) / len(cycles)),
+            "imbalance_pct": round((hi - lo) / lo * 100.0, 3) if lo else None,
+        }, open("metrics.json", "w"), indent=2)
+    PY
+
+metrics_extract:
+  files: ["metrics.json"]
+  stdout:
+    packet_payload_bytes: "Packet payload size:\\s*([0-9]+)"
+
+matrix:
+  network: [placeholder, ecmp_baseline, solution]
+  workload: [32mb, 64mb]

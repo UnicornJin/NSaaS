@@ -204,7 +204,11 @@ func (a *Agent) runCompile(ctx context.Context, slotID, ws string, plan BuildPla
 	// Memory-aware parallelism: eva nodes compile at full width, the 16 GiB
 	// desktop never forks more compilers than it can hold.
 	jobs := a.effectiveJobs(plan)
-	plan.CompileCmd = substituteJobs(plan.CompileCmd, jobs)
+	resolved := make([]string, len(plan.CompileCmd))
+	for i, part := range plan.CompileCmd {
+		resolved[i] = substitute(part, ws, ws, "")
+	}
+	plan.CompileCmd = substituteJobs(resolved, jobs)
 	log.Printf("build: %s uses -j%d (build_cores=%d, mem-aware)", shortHash(plan.TreeHash), jobs, plan.BuildCores)
 	logDir := filepath.Join(ws, ".nsaas")
 	if err := os.MkdirAll(logDir, 0o755); err != nil {

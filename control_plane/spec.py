@@ -105,7 +105,7 @@ def parse_spec(text: str) -> ExperimentSpec:
     if run_block:
         if not isinstance(run_block, dict):
             raise SpecError("run must be a mapping")
-        for key in ("cmd", "cwd", "env", "timeout_sec"):
+        for key in ("cmd", "cwd", "env", "timeout_sec", "setup_cmd", "teardown_cmd"):
             if key in run_block:
                 defaults["run_cmd" if key == "cmd" else f"run_{key}"] = run_block[key]
     if metrics_block:

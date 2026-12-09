@@ -414,19 +414,29 @@ class ClusterService:
         subdir = str(params.get("subdir") or "").strip("/")
         configure = params.get("configure_cmd")
         build = params.get("build_cmd")
+        pre = params.get("pre_build_cmd")
         preserve = params.get("preserve_paths")
         if preserve:
             build_plan.preserve_paths = [str(p) for p in preserve]
-        if configure or build:
+        if configure or build or pre:
             parts = ["set -eu"]
+            if pre:
+                parts.append(str(pre).rstrip("\n"))
             if subdir:
                 parts.append(f"cd {shlex.quote(subdir)}")
             if configure:
+                guard = str(params.get("configure_if") or "build")
                 parts.append(
-                    "if [ ! -d build ]; then " + join_cmd(list(configure)) + "; fi"
+                    f"if [ ! -d {shlex.quote(guard)} ]; then " + join_cmd(list(configure)) + "; fi"
                 )
             if build:
                 parts.append(join_cmd(list(build)))
+            elif not configure:
+                # no explicit build step: append the adapter's default body
+                default = build_plan.compile_cmd[-1] if build_plan.compile_cmd else ""
+                body = default.split("\n", 1)[1] if "\n" in default else default
+                if body.strip():
+                    parts.append(body.rstrip("\n"))
             build_plan.compile_cmd = ["/bin/sh", "-c", "\n".join(parts) + "\n"]
         elif subdir and build_plan.compile_cmd:
             script = build_plan.compile_cmd[-1]

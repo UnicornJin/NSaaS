@@ -114,6 +114,8 @@ type SlotEvent struct {
 type RunPlan struct {
 	Argv         []string          `json:"argv"`
 	Cwd          string            `json:"cwd"`
+	SetupCmd     string            `json:"setup_cmd,omitempty"`
+	TeardownCmd  string            `json:"teardown_cmd,omitempty"`
 	Env          map[string]string `json:"env"`
 	FilesToWrite map[string]string `json:"files_to_write"`
 	CollectGlobs []string          `json:"collect_globs"`

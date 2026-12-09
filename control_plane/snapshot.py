@@ -45,6 +45,8 @@ ALWAYS_EXCLUDED = (
     "*.dylib",
     "*.pyc",
     ".DS_Store",
+    "nsaas_*.yaml",
+    "nsaas_*.yml",
 )
 
 MAX_SNAPSHOT_BYTES = 2 * 1024**3

@@ -146,6 +146,8 @@ class NS3Adapter:
         return RunPlan(
             argv=argv,
             cwd=str(params.get("run_cwd") or "{SLOT_DIR}"),
+            setup_cmd=params.get("run_setup_cmd") or None,
+            teardown_cmd=params.get("run_teardown_cmd") or None,
             env=env,
             files_to_write=files,
             collect_globs=["metrics.json", "results.json", "*.csv", "*.txt", "stdout.log", "stderr.log"],

@@ -84,6 +84,22 @@ func (a *Agent) handleStart(ctx context.Context, payload StartSlotPayload) {
 		a.failSlot(payload.SlotID, "run_plan.argv is empty")
 		return
 	}
+
+	if plan.SetupCmd != "" {
+		script := substitute(plan.SetupCmd, slotDir, workspace, artifactDir)
+		setup := exec.Command("/bin/sh", "-c", script) //nolint:gosec
+		setup.Dir = slotDir
+		setup.Env = append(os.Environ(),
+			"NSAAS_SLOT_DIR="+slotDir,
+			"NSAAS_WORKSPACE="+workspace,
+			"NSAAS_ARTIFACT_DIR="+artifactDir,
+		)
+		setup.SysProcAttr = sysProcAttr()
+		if out, err := setup.CombinedOutput(); err != nil {
+			a.failSlot(payload.SlotID, "setup failed: "+err.Error()+"\n"+string(out))
+			return
+		}
+	}
 	argv := make([]string, len(plan.Argv))
 	for i, arg := range plan.Argv {
 		argv[i] = substitute(arg, slotDir, workspace, artifactDir)
@@ -222,6 +238,24 @@ func (a *Agent) handleStart(ctx context.Context, payload StartSlotPayload) {
 		}
 	}
 	log.Printf("slot %s finished exit=%d aborted=%v duration=%s", payload.SlotID, exitCode, aborted, time.Since(started).Round(time.Millisecond))
+
+	// Project-declared post-processing (e.g. summarise a simulator report into
+	// metrics.json). Runs before logs/results are uploaded.
+	if plan.TeardownCmd != "" {
+		script := substitute(plan.TeardownCmd, slotDir, workspace, artifactDir)
+		td := exec.Command("/bin/sh", "-c", script) //nolint:gosec
+		td.Dir = slotDir
+		td.Env = append(os.Environ(),
+			"NSAAS_SLOT_DIR="+slotDir,
+			"NSAAS_WORKSPACE="+workspace,
+			"NSAAS_ARTIFACT_DIR="+artifactDir,
+			fmt.Sprintf("NSAAS_EXIT_CODE=%d", exitCode),
+		)
+		td.SysProcAttr = sysProcAttr()
+		if out, err := td.CombinedOutput(); err != nil {
+			log.Printf("slot %s: teardown failed: %v\n%s", payload.SlotID, err, lastLines(string(out), 20))
+		}
+	}
 
 	// Collect and ship results; upload logs before the event so the control
 	// plane can parse metrics as soon as the event lands.
@@ -403,4 +437,13 @@ func portString(ports []int) string {
 		parts[i] = strconv.Itoa(p)
 	}
 	return strings.Join(parts, ",")
+}
+
+// lastLines trims a command transcript for logging.
+func lastLines(text string, lines int) string {
+	parts := strings.Split(strings.TrimRight(text, "\n"), "\n")
+	if len(parts) > lines {
+		parts = parts[len(parts)-lines:]
+	}
+	return strings.Join(parts, "\n")
 }
